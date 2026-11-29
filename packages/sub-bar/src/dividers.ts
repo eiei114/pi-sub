@@ -41,7 +41,7 @@ export function buildDividerLine(
 			if (segment === dividerChar) {
 				lineChars[pos] = joinChar;
 			}
-			pos += Math.max(1, visibleWidth(segment));
+			pos += visibleWidth(segment);
 		}
 	}
 	return theme.fg(dividerColor, lineChars.join(""));
