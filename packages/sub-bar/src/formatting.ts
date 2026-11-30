@@ -207,8 +207,11 @@ function resolveUsageColorTargets(settings?: Settings): {
 }
 
 function formatElapsedSince(timestamp: number): string {
-	const diffMs = Date.now() - timestamp;
-	if (diffMs >= 0 && diffMs < 1000) return "just now";
+	// A provider timestamp can sit slightly ahead of the local clock after a
+	// device clock change. Negative ages are still "now": clamp before bucketing
+	// so a future timestamp never renders as an already elapsed second.
+	const diffMs = Math.max(0, Date.now() - timestamp);
+	if (diffMs < 1000) return "just now";
 	if (diffMs < 60000) {
 		const seconds = Math.max(1, Math.floor(diffMs / 1000));
 		return `${seconds}s`;
