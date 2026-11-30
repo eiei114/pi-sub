@@ -173,6 +173,13 @@ for (const [ageMs, expected] of [
 	[0, "Last upd.: just now"],
 	[999, "Last upd.: just now"],
 	[1000, "Last upd.: 1s ago"],
+	// A provider timestamp slightly ahead of the local clock (clock adjustment)
+	// must still read as current, not as an already elapsed second.
+	[-1, "Last upd.: just now"],
+	[-999, "Last upd.: just now"],
+	[-1000, "Last upd.: just now"],
+	[-1500, "Last upd.: just now"],
+	[-(5 * 60 * 1000), "Last upd.: just now"],
 	[5 * 60 * 1000, "Last upd.: 5m ago"],
 	[undefined, "Fetch failed"],
 ] as const) {
