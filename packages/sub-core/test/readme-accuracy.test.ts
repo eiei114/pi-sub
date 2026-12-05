@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { PROVIDERS, PROVIDER_DISPLAY_NAMES } from "@eiei114/pi-sub-shared";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const readmePath = path.join(repoRoot, "README.md");
+const subBarReadmePath = path.join(repoRoot, "packages", "sub-bar", "README.md");
 const packagesDir = path.join(repoRoot, "packages");
 
 function workspacePackageNames(): string[] {
@@ -107,6 +109,39 @@ test("README lists watch-mode commands for packages that expose them", () => {
 				readme,
 				new RegExp(`npm run test:watch -w ${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
 				`README should document test:watch for ${name}`,
+			);
+		}
+	}
+});
+
+/** First-column cell of every markdown table row inside a README section. */
+function tableProviderColumn(readme: string, heading: string): string[] {
+	const escapedHeading = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const match = new RegExp(`^#{2,6}\\s+${escapedHeading}\\s*$`, "m").exec(readme);
+	assert.ok(match, `sub-bar README should have a "${heading}" section`);
+
+	const afterHeading = readme.slice(match.index + match[0].length);
+	const nextHeading = /^#{1,6}\s/m.exec(afterHeading);
+	const section = nextHeading ? afterHeading.slice(0, nextHeading.index) : afterHeading;
+
+	return section
+		.split("\n")
+		.filter((line) => line.trimStart().startsWith("|"))
+		.map((line) => line.split("|")[1]?.trim() ?? "")
+		.filter((cell) => cell.length > 0 && !/^[-:\s]+$/.test(cell));
+}
+
+test("sub-bar README provider tables list every registered provider", () => {
+	const readme = fs.readFileSync(subBarReadmePath, "utf8");
+
+	for (const heading of ["Supported Providers", "Provider Feature Matrix"]) {
+		const listed = tableProviderColumn(readme, heading);
+
+		for (const provider of PROVIDERS) {
+			const displayName = PROVIDER_DISPLAY_NAMES[provider];
+			assert.ok(
+				listed.includes(displayName),
+				`sub-bar README "${heading}" should list ${provider} as "${displayName}"`,
 			);
 		}
 	}
