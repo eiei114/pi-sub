@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { ProviderStatus, UsageSnapshot } from "@eiei114/pi-sub-shared";
 import { formatCompactStatus, formatCompactStatusWithWidth } from "../src/format.js";
 
@@ -138,10 +139,54 @@ test("width-aware compact status keeps percent with top priority on narrow width
 		const output = formatCompactStatusWithWidth(usage, width);
 		assert.ok(output !== undefined, `width ${width} must return a line`);
 		assert.ok(Array.from(output).length <= width, `width ${width} overflows: ${JSON.stringify(output)}`);
+		assert.ok(visibleWidth(output) <= width, `width ${width} overflows in columns: ${JSON.stringify(output)}`);
 		assert.ok(output.includes("%"), `width ${width} must keep percent: ${JSON.stringify(output)}`);
 	}
 });
 
 test("width-aware compact status hides when even percent cannot fit", () => {
 	assert.equal(formatCompactStatusWithWidth(buildUsage(), 1), "");
+});
+
+test("width-aware compact status degrades a full-width CJK label that fits in code points but not columns", () => {
+	const usage = buildUsage({ windows: [{ label: "週間枠", usedPercent: 3 }] });
+	const full = formatCompactStatus(usage);
+	assert.equal(full, "週間枠 3%");
+	// 6 code points would fit in 7, but the terminal renders 9 columns.
+	assert.ok(Array.from(full).length <= 7);
+	assert.equal(visibleWidth(full), 9);
+	assert.equal(formatCompactStatusWithWidth(usage, 7), "3%");
+	assert.equal(formatCompactStatusWithWidth(usage, 9), full);
+});
+
+test("width-aware compact status keeps a combining-mark label that fits in columns but not code points", () => {
+	const label = "e\u0301e\u0301e\u0301";
+	const usage = buildUsage({ windows: [{ label, usedPercent: 3 }] });
+	const full = formatCompactStatus(usage);
+	assert.equal(full, `${label} 3%`);
+	// 9 code points overflow a width of 6, but the terminal renders 6 columns.
+	assert.ok(Array.from(full).length > 6);
+	assert.equal(visibleWidth(full), 6);
+	assert.equal(formatCompactStatusWithWidth(usage, 6), full);
+});
+
+test("width-aware compact status counts a ZWJ emoji sequence as one grapheme cluster", () => {
+	const usage = buildUsage({ windows: [{ label: "👨‍👩‍👧", usedPercent: 3 }] });
+	const full = formatCompactStatus(usage);
+	assert.equal(full, "👨‍👩‍👧 3%");
+	assert.equal(visibleWidth(full), 5);
+	assert.equal(formatCompactStatusWithWidth(usage, 5), full);
+	assert.equal(formatCompactStatusWithWidth(usage, 4), "3%");
+});
+
+test("width-aware compact status ASCII expectations are unchanged at their current widths", () => {
+	assert.equal(formatCompactStatusWithWidth(buildUsage(), 80), "3h4m 3% · 6d11h 7%");
+	const clamped = buildUsage({
+		windows: [
+			{ label: "Short", usedPercent: -12.4 },
+			{ label: "Long", usedPercent: 127.6 },
+		],
+	});
+	assert.equal(formatCompactStatusWithWidth(clamped, 7), "0% 100%");
+	assert.equal(formatCompactStatusWithWidth(clamped, 4), "0%");
 });

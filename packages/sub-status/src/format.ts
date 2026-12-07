@@ -1,3 +1,4 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { ProviderStatus, RateWindow, UsageSnapshot } from "@eiei114/pi-sub-shared";
 
 function clampPercent(value: number): number {
@@ -62,14 +63,12 @@ export function formatCompactStatus(usage: UsageSnapshot | undefined): string | 
 	return parts.join(" · ");
 }
 
-function textWidth(text: string): number {
-	return Array.from(text).length;
-}
-
 /**
  * Width-aware compact status with percent top priority.
  *
  * Priority (highest first): percent > window label > stale/incident suffixes.
+ * Widths are measured in terminal display columns (full-width characters count
+ * as two columns, combining marks and ZWJ sequences as one grapheme cluster).
  * Degraded levels join with a single ASCII space and the narrowest levels use
  * pure ASCII percent text, so the result is identical on macOS and Windows.
  * Returns "" when even the first window percent does not fit, so callers hide
@@ -79,14 +78,14 @@ export function formatCompactStatusWithWidth(usage: UsageSnapshot | undefined, w
 	const full = formatCompactStatus(usage);
 	if (full === undefined) return undefined;
 	if (!(width > 0)) return full;
-	if (textWidth(full) <= width) return full;
+	if (visibleWidth(full) <= width) return full;
 	if (!usage || usage.windows.length === 0) return full;
 	const windows = usage.windows.slice(0, 2);
 	const labeled = windows.map(formatWindow).filter(Boolean).join(' ');
-	if (labeled && textWidth(labeled) <= width) return labeled;
+	if (labeled && visibleWidth(labeled) <= width) return labeled;
 	const pcts = windows.map((w) => `${clampPercent(w.usedPercent)}%`).join(' ');
-	if (pcts && textWidth(pcts) <= width) return pcts;
+	if (pcts && visibleWidth(pcts) <= width) return pcts;
 	const first = windows.length > 0 ? `${clampPercent(windows[0].usedPercent)}%` : '';
-	if (first && textWidth(first) <= width) return first;
+	if (first && visibleWidth(first) <= width) return first;
 	return '';
 }
