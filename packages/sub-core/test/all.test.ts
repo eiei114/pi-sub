@@ -1,5 +1,5 @@
-// Must stay first: redirects PI_CODING_AGENT_DIR to a temp dir before any src
-// module computes its cache paths (see usage-fetch.test.ts).
+import "./test-agent-dir.js";
+// Must stay first among src importers: see usage-fetch.test.ts.
 import "./usage-fetch.test.js";
 import "./credentials.test.js";
 import "./errors.test.js";

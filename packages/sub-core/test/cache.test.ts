@@ -1,187 +1,70 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import fs from "node:fs";
-import * as path from "node:path";
+import { TEST_AGENT_DIR } from './test-agent-dir.js';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
-	CACHE_PATH,
-	fetchWithCache,
-	onCacheSnapshot,
-	onCacheUpdate,
-	readCache,
-	updateCacheStatus,
-	watchCacheUpdates,
-} from "../src/cache.js";
-import { getCacheLockPath, getLegacyAgentCachePath } from "../src/paths.js";
+	assertIsolatedReport,
+	fingerprintSource,
+	runCacheScenario,
+	type CacheScenario,
+	type SourceFingerprint,
+} from './cache-isolation.js';
 
-const LOCK_PATH = getCacheLockPath();
-const LEGACY_AGENT_CACHE_PATH = getLegacyAgentCachePath();
+const CALLER_AGENT_SENTINEL = 'caller-agent-sentinel.txt';
 
-function wait(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
+function assertSourceUnchanged(before: SourceFingerprint): void {
+	const after = fingerprintSource();
+	assert.deepEqual(after, before);
 }
 
-async function withCacheFiles(fn: () => Promise<void> | void): Promise<void> {
-	const cacheDir = path.dirname(CACHE_PATH);
-	const lockDir = path.dirname(LOCK_PATH);
-	fs.mkdirSync(cacheDir, { recursive: true });
-	fs.mkdirSync(lockDir, { recursive: true });
-
-	const cacheExists = fs.existsSync(CACHE_PATH);
-	const lockExists = fs.existsSync(LOCK_PATH);
-	const cacheBackup = cacheExists ? fs.readFileSync(CACHE_PATH, "utf-8") : null;
-	const lockBackup = lockExists ? fs.readFileSync(LOCK_PATH, "utf-8") : null;
-
-	try {
-		await fn();
-	} finally {
-		if (lockBackup !== null) {
-			fs.writeFileSync(LOCK_PATH, lockBackup, "utf-8");
-		} else if (fs.existsSync(LOCK_PATH)) {
-			fs.unlinkSync(LOCK_PATH);
-		}
-		if (cacheBackup !== null) {
-			fs.writeFileSync(CACHE_PATH, cacheBackup, "utf-8");
-		} else if (fs.existsSync(CACHE_PATH)) {
-			fs.unlinkSync(CACHE_PATH);
-		}
+function assertCallerAgentDirUntouched(): void {
+	const sentinelPath = `${TEST_AGENT_DIR}/${CALLER_AGENT_SENTINEL}`;
+	if (!fs.existsSync(sentinelPath)) {
+		fs.writeFileSync(sentinelPath, 'caller-sentinel\n', 'utf-8');
 	}
+	assert.equal(fs.readFileSync(sentinelPath, 'utf-8'), 'caller-sentinel\n');
+
+	const leftovers = fs
+		.readdirSync(TEST_AGENT_DIR, { recursive: true })
+		.map((entry) => String(entry))
+		.filter((entry) => entry.includes('cache'));
+	assert.deepEqual(leftovers, []);
 }
 
-test("readCache migrates legacy agent cache file", async () => {
-	await withCacheFiles(() => {
-		const legacyValue = {
-			anthropic: {
-				fetchedAt: 456,
-				usage: {
-					provider: "anthropic",
-					displayName: "Claude Plan",
-					windows: [],
-				},
-			},
-		};
+function runIsolated(scenario: CacheScenario): void {
+	const before = fingerprintSource();
+	const report = runCacheScenario(scenario);
+	assertIsolatedReport(report);
+	assert.ok(report.checks.length > 0);
+	assert.deepEqual(report.checks, [...new Set(report.checks)]);
+	assertSourceUnchanged(before);
+	assertCallerAgentDirUntouched();
+}
 
-		if (fs.existsSync(CACHE_PATH)) {
-			fs.unlinkSync(CACHE_PATH);
-		}
-		fs.mkdirSync(path.dirname(LEGACY_AGENT_CACHE_PATH), { recursive: true });
-		fs.writeFileSync(LEGACY_AGENT_CACHE_PATH, JSON.stringify(legacyValue), "utf-8");
-
-		const cache = readCache();
-		assert.equal(cache.anthropic?.fetchedAt, 456);
-		assert.ok(fs.existsSync(CACHE_PATH));
-		assert.equal(fs.existsSync(LEGACY_AGENT_CACHE_PATH), false);
-	});
+test('cache and migration paths resolve inside a disposable package copy', () => {
+	runIsolated('paths');
 });
 
-test("readCache recovers from truncated JSON", async () => {
-	await withCacheFiles(() => {
-		const cacheValue = {
-			copilot: {
-				fetchedAt: 123,
-				usage: {
-					provider: "copilot",
-					displayName: "Copilot Plan",
-					windows: [],
-				},
-			},
-		};
-		const corrupted = `${JSON.stringify(cacheValue)}garbage`;
-		fs.writeFileSync(CACHE_PATH, corrupted, "utf-8");
-		// Fast writes may share an mtime on Windows; ensure readCache sees this file update.
-		const changedAt = new Date(Date.now() + 60_000);
-		fs.utimesSync(CACHE_PATH, changedAt, changedAt);
-
-		const cache = readCache();
-		assert.equal(cache.copilot?.fetchedAt, 123);
-
-		const repaired = JSON.parse(fs.readFileSync(CACHE_PATH, "utf-8")) as typeof cacheValue;
-		assert.ok(repaired.copilot);
-	});
+test('readCache migrates a legacy agent cache file without touching shared paths', () => {
+	runIsolated('legacy-agent-migration');
 });
 
-test("watchCacheUpdates waits for lock release", async () => {
-	await withCacheFiles(async () => {
-		fs.writeFileSync(CACHE_PATH, "{}", "utf-8");
-		fs.writeFileSync(LOCK_PATH, String(Date.now()), "utf-8");
-
-		const snapshots: Array<Record<string, unknown>> = [];
-		const updates: Array<string> = [];
-		const offSnapshot = onCacheSnapshot((cache) => snapshots.push(cache));
-		const offUpdate = onCacheUpdate((provider) => updates.push(provider));
-		const stop = watchCacheUpdates({ debounceMs: 5, pollIntervalMs: 20, lockRetryMs: 50 });
-
-		const cacheValue = {
-			copilot: {
-				fetchedAt: Date.now(),
-				usage: { provider: "copilot", displayName: "Copilot", windows: [] },
-			},
-		};
-		fs.writeFileSync(CACHE_PATH, JSON.stringify(cacheValue), "utf-8");
-
-		await wait(40);
-		assert.equal(snapshots.length, 0);
-
-		fs.unlinkSync(LOCK_PATH);
-		await wait(80);
-
-		stop();
-		offSnapshot();
-		offUpdate();
-
-		assert.ok(snapshots.length > 0);
-		assert.ok(updates.includes("copilot"));
-	});
+test('readCache migrates a package-local legacy cache file without touching the checkout', () => {
+	runIsolated('package-legacy-migration');
 });
 
-test("fetchWithCache skips duplicate fetch when lock is unavailable", async () => {
-	await withCacheFiles(async () => {
-		if (fs.existsSync(CACHE_PATH)) {
-			fs.unlinkSync(CACHE_PATH);
-		}
-		fs.writeFileSync(LOCK_PATH, JSON.stringify({ token: "other", acquiredAt: Date.now() }), "utf-8");
-		const releaseTimer = setTimeout(() => {
-			if (fs.existsSync(LOCK_PATH)) {
-				fs.unlinkSync(LOCK_PATH);
-			}
-		}, 50);
-
-		let fetchCalls = 0;
-		const result = await fetchWithCache("copilot", 0, async () => {
-			fetchCalls += 1;
-			return {
-				usage: {
-					provider: "copilot" as const,
-					displayName: "Copilot",
-					windows: [],
-				},
-			};
-		});
-		clearTimeout(releaseTimer);
-
-		assert.equal(fetchCalls, 0);
-		assert.equal(result.usage, undefined);
-	});
+test('readCache recovers from truncated JSON in the isolated cache', () => {
+	runIsolated('truncated-json');
 });
 
-test("updateCacheStatus skips writes when lock is unavailable", async () => {
-	await withCacheFiles(async () => {
-		const initialCache = {
-			copilot: {
-				fetchedAt: 123,
-				usage: {
-					provider: "copilot",
-					displayName: "Copilot",
-					windows: [],
-				},
-				status: { indicator: "none" as const },
-			},
-		};
-		fs.writeFileSync(CACHE_PATH, JSON.stringify(initialCache), "utf-8");
-		fs.writeFileSync(LOCK_PATH, JSON.stringify({ token: "other", acquiredAt: Date.now() }), "utf-8");
+test('watchCacheUpdates waits for lock release in the isolated cache', () => {
+	runIsolated('watch-lock-release');
+});
 
-		await updateCacheStatus("copilot", { indicator: "major" });
+test('fetchWithCache skips duplicate fetch when the isolated lock is unavailable', () => {
+	runIsolated('fetch-cache-lock');
+});
 
-		const after = JSON.parse(fs.readFileSync(CACHE_PATH, "utf-8")) as typeof initialCache;
-		assert.equal(after.copilot.status?.indicator, "none");
-	});
+test('updateCacheStatus skips writes when the isolated lock is unavailable', () => {
+	runIsolated('status-lock');
 });
