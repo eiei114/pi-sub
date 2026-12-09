@@ -1,6 +1,6 @@
 # sub-bar
 
-Usage widget extension for [pi-coding-agent](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent).
+Usage widget extension for [pi-coding-agent](https://github.com/earendil-works/pi).
 
 Displays current provider usage in a widget below the editor. Fetching and caching are handled by `sub-core`.
 
@@ -34,12 +34,17 @@ https://github.com/user-attachments/assets/d61d82f6-afd0-45fc-82f3-69910543aa7a
 | Google Gemini | Pro/Flash quotas | ✅ |
 | Antigravity | Model quotas | ✅ |
 | OpenAI Codex | Primary/secondary windows | ✅ |
+| Kimi for Coding | Week + 5h rolling windows | - |
+| OpenRouter | Key spending cap + account credit | - |
+| Cursor | Auto/API/On-Demand/Personal rails | - |
 | OpenCode | 5h/Week/Month windows | - |
 | OpenDesign | 5h/Week windows | - |
+| Command Code | 5h/Week windows, credit labels | - |
 | AWS Kiro | Credits | - |
 | z.ai | Tokens/monthly limits | - |
 | xAI (Grok) | Subscription quota window | - |
 | Devin | Daily/Weekly organization quota | - |
+| Ollama Cloud | Session/Week/Month windows, cost | - |
 | Meta (Muse) | Signed-in state only (no quota data) | - |
 
 ### Provider Feature Matrix
@@ -51,14 +56,20 @@ https://github.com/user-attachments/assets/d61d82f6-afd0-45fc-82f3-69910543aa7a
 | Google Gemini | Pro, Flash | - | ✅ | - | Quotas aggregated per model family |
 | Antigravity | Models | - | ✅ | ✅ | Sandbox Cloud Code Assist quotas |
 | OpenAI Codex | Primary, Secondary | - | ✅ | ✅ | Credits not yet supported (PRs welcome!) |
+| Kimi for Coding | 5h, Week | - | - | ✅ | Rolling plan quota from `api.kimi.com`; OAuth via the `kimi-coding` auth.json entry or `KIMI_API_KEY` |
+| OpenRouter | Key limit, Credits | Key spend/cap + account credit | - | ✅ | `/api/v1/key` is authoritative, `/api/v1/credits` is best effort; key from `OPENROUTER_API_KEY`, `OPENROUTER_KEY` or the `openrouter` auth.json entry |
+| Cursor | Models, Other, On-Demand, Personal | - | - | - | Unofficial plan rails: `Models` is the Auto rail, `Other` the API rail, `Personal` the legacy overall rail; `crsr_` API keys are exchanged for a JWT before the fetch |
 | OpenCode | 5h, Week, Month | - | - | ✅ | Go subscription quotas, unofficial API |
 | OpenDesign | 5h, Week | - | - | ✅ | Design Plan Coding Plan windows from the Vela CLI (`vela login`), unofficial; workspace id required |
+| Command Code | 5h, Week | Monthly + purchased/free credits | - | - | Unofficial `api.commandcode.ai` billing API; key from `COMMAND_CODE_API_KEY`, `~/.commandcode/auth.json` or the `command-code` auth.json entry |
 | AWS Kiro | Credits | - | - | - | - |
 | z.ai | Tokens, Monthly | - | - | - | API quota limits |
 | xAI (Grok) | Week, Month, Usage | - | - | - | Subscription (SuperGrok/Grok) quota only, unofficial endpoint, base `xai` OAuth account only |
 | Devin | Day, Week | - | - | - | Organization quota, unofficial endpoint, session token from the `devin` auth.json entry |
 | Ollama Cloud | Session, Week, Month | Cost | - | - | ollama.com usage quota, API key from `OLLAMA_API_KEY` or the `ollama-cloud` auth.json entry |
 | Meta (Muse) | - | - | - | - | Subscription sign-in state only: Meta publishes no usage endpoint, base `meta` OAuth account only |
+
+Window visibility is configurable per provider in `sub-bar:settings` → Provider Settings (see [Provider UI Settings](#provider-ui-settings)).
 
 ## Installation
 
