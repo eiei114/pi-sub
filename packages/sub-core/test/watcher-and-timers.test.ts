@@ -556,7 +556,7 @@ console.log(JSON.stringify({ coldDelays: coldTimers.map((entry) => entry.delay),
 	assert.deepEqual(report.rearmDelays, [10_000], "a context-less cold-start tick must re-arm at <=10s, not the full interval");
 });
 
-test("Given invalid refresh intervals from settings, When timers are armed, Then NaN disables the timer and oversized intervals are capped instead of looping every millisecond", (t) => {
+test("Given invalid refresh intervals from settings, When timers are armed, Then NaN disables the timer and oversized intervals cap each timeout but keep the full interval", (t) => {
 	const report = runSubCoreProbe(
 		t,
 		`
@@ -595,12 +595,24 @@ const nanDelays = timeouts.slice(beforeNaN).map((entry) => entry.delay).filter((
 const beforeHuge = timeouts.length;
 bus.emit("sub-core:settings:patch", { patch: { behavior: { refreshInterval: 3_000_000 } } });
 await new Promise((r) => origSetTimeout(r, 50));
-const hugeDelays = timeouts.slice(beforeHuge).map((entry) => entry.delay).filter((d) => !Number.isFinite(d) || d >= 1000);
+const hugeTimers = timeouts.slice(beforeHuge).filter((entry) => !Number.isFinite(entry.delay) || entry.delay >= 1000);
+const hugeDelays = hugeTimers.map((entry) => entry.delay);
+
+// Fire the capped timer as if it elapsed. The requested 3,000,000,000 ms interval has not passed,
+// so the scheduler must wait for the remainder instead of refreshing.
+const realDateNow = Date.now;
+const firedAt = realDateNow() + 2_147_483_647;
+Date.now = () => firedAt;
+const beforeFire = timeouts.length;
+hugeTimers[0]?.fn();
+await new Promise((r) => origSetTimeout(r, 50));
+const remainingDelays = timeouts.slice(beforeFire).map((entry) => entry.delay).filter((d) => !Number.isFinite(d) || d >= 1000);
+Date.now = realDateNow;
 
 for (const fn of lifecycle.get("session_shutdown") ?? []) {
 	await fn({}, {});
 }
-console.log(JSON.stringify({ nanDelays, hugeDelays }));
+console.log(JSON.stringify({ nanDelays, hugeDelays, remainingDelays }));
 `,
 	);
 
@@ -611,6 +623,13 @@ console.log(JSON.stringify({ nanDelays, hugeDelays }));
 	assert.ok(
 		hugeDelays[0] > 2_147_000_000 && hugeDelays[0] <= 2_147_483_647,
 		`an oversized interval must arm at the setTimeout limit, got ${hugeDelays[0]}`,
+	);
+	const remainingDelays = report.remainingDelays as number[];
+	assert.equal(remainingDelays.length, 1, `expected one re-armed timer, got ${JSON.stringify(remainingDelays)}`);
+	// A refresh would re-arm at the full capped delay instead. Remaining wait: 3,000,000,000 - 2,147,483,647 = 852,516,353 ms, minus the few ms the probe itself took.
+	assert.ok(
+		remainingDelays[0] > 852_000_000 && remainingDelays[0] <= 852_516_353,
+		`the scheduler must wait for the rest of the requested interval, got ${remainingDelays[0]}`,
 	);
 });
 

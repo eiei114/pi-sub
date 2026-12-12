@@ -342,10 +342,11 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		run: (ctx: ExtensionContext) => Promise<void>,
 		setTimer: (timer: ReturnType<typeof setTimeout> | undefined) => void,
 	): void {
-		// Settings read from disk are not validated: treat NaN as disabled and cap overflowing
-		// intervals, otherwise the timer chain re-arms every millisecond.
+		// Settings read from disk are not validated: treat NaN as disabled. Intervals beyond the
+		// setTimeout limit stay intact for the elapsed-time check; only each timeout delay is capped
+		// below, otherwise Node overflows it to 1 ms and the timer chain re-arms every millisecond.
 		if (!Number.isFinite(requestedIntervalMs) || requestedIntervalMs <= 0 || disposed) return;
-		const intervalMs = Math.min(requestedIntervalMs, MAX_TIMER_DELAY_MS);
+		const intervalMs = requestedIntervalMs;
 		const isStale = () => disposed || scheduleVersion !== refreshScheduleVersion;
 		const coldStartDelayMs = Math.min(intervalMs, 10_000);
 		const arm = (delayMs: number): void => {
