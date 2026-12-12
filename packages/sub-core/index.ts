@@ -85,6 +85,8 @@ const TOOL_NAMES = {
 type ToolName = (typeof TOOL_NAMES)[keyof typeof TOOL_NAMES][number];
 
 const SETTINGS_FALLBACK_POLL_MS = 30_000;
+/** Largest delay `setTimeout` accepts; longer delays overflow and fire after 1 ms. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 type SubCoreGlobalState = { active: boolean };
 const subCoreGlobal = globalThis as typeof globalThis & { __piSubCore?: SubCoreGlobalState };
@@ -335,12 +337,15 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 
 	function schedulePeriodicRefresh(
 		scheduleVersion: number,
-		intervalMs: number,
+		requestedIntervalMs: number,
 		getLastAt: () => number,
 		run: (ctx: ExtensionContext) => Promise<void>,
 		setTimer: (timer: ReturnType<typeof setTimeout> | undefined) => void,
 	): void {
-		if (intervalMs <= 0 || disposed) return;
+		// Settings read from disk are not validated: treat NaN as disabled and cap overflowing
+		// intervals, otherwise the timer chain re-arms every millisecond.
+		if (!Number.isFinite(requestedIntervalMs) || requestedIntervalMs <= 0 || disposed) return;
+		const intervalMs = Math.min(requestedIntervalMs, MAX_TIMER_DELAY_MS);
 		const isStale = () => disposed || scheduleVersion !== refreshScheduleVersion;
 		const coldStartDelayMs = Math.min(intervalMs, 10_000);
 		const arm = (delayMs: number): void => {
@@ -364,7 +369,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 				} else {
 					arm(Math.max(1, intervalMs - elapsed));
 				}
-			}, delayMs);
+			}, Math.min(MAX_TIMER_DELAY_MS, Math.max(1, delayMs)));
 			timer.unref?.();
 			setTimer(timer);
 		};
@@ -533,20 +538,24 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (disposed) return;
 		if (settingsWatchStarted) return;
 		settingsWatchStarted = true;
-		if (!settingsSnapshot) {
-			const content = readSettingsFile();
-			if (content) {
-				settingsSnapshot = content;
-				try {
-					const stat = fs.statSync(SETTINGS_PATH, { throwIfNoEntry: false });
-					if (stat?.mtimeMs) settingsMtimeMs = stat.mtimeMs;
-				} catch {
-					// Ignore
-				}
-			}
-		}
-		if (!tryAttachSettingsWatcher()) {
+		if (!settingsSnapshot) captureSettingsSnapshot();
+		if (tryAttachSettingsWatcher()) {
+			// The watcher attaches a tick after settings load; catch edits made in between.
+			checkSettingsFile(true);
+		} else {
 			startSettingsFallbackPoll();
+		}
+	}
+
+	function captureSettingsSnapshot(): void {
+		const content = readSettingsFile();
+		if (!content) return;
+		settingsSnapshot = content;
+		try {
+			const stat = fs.statSync(SETTINGS_PATH, { throwIfNoEntry: false });
+			if (stat?.mtimeMs) settingsMtimeMs = stat.mtimeMs;
+		} catch {
+			// Ignore
 		}
 	}
 
@@ -628,6 +637,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (settingsLoaded) return;
 		settings = loadSettings();
 		settingsLoaded = true;
+		// Snapshot the file now so the watcher's first comparison catches edits made before it attaches.
+		captureSettingsSnapshot();
 		registerToolsFromSettings(settings);
 		setupRefreshInterval();
 		startupWatchTimer = setTimeout(() => {

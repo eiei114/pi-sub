@@ -534,3 +534,96 @@ console.log(JSON.stringify({ coldDelays: coldTimers.map((entry) => entry.delay),
 	assert.deepEqual(report.coldDelays, [10_000], "settings load must arm one usage timer at the cold-start delay");
 	assert.deepEqual(report.rearmDelays, [10_000], "a context-less cold-start tick must re-arm at <=10s, not the full interval");
 });
+
+test("Given invalid refresh intervals from settings, When timers are armed, Then NaN disables the timer and oversized intervals are capped instead of looping every millisecond", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import { EventEmitter } from "node:events";
+
+const timeouts = [];
+const origSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, delay, ...args) => {
+	timeouts.push({ fn, delay: Number(delay) });
+	return origSetTimeout(fn, delay, ...args);
+};
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+initial.behavior.refreshInterval = 60;
+initial.statusRefresh.refreshInterval = 0;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+${SUB_CORE_PI_HARNESS}
+createExtension(pi, deps);
+const ctx = { model: undefined, hasUI: false };
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, ctx);
+}
+
+// A non-numeric value from disk becomes NaN; it must not arm a timer.
+const beforeNaN = timeouts.length;
+bus.emit("sub-core:settings:patch", { patch: { behavior: { refreshInterval: "60s" } } });
+const nanDelays = timeouts.slice(beforeNaN).map((entry) => entry.delay).filter((d) => !Number.isFinite(d) || d >= 1000);
+
+// The NaN patch also ran a refresh, so the next schedule starts from the full interval.
+// An interval beyond the setTimeout limit must be capped, not overflow to a 1 ms delay.
+const beforeHuge = timeouts.length;
+bus.emit("sub-core:settings:patch", { patch: { behavior: { refreshInterval: 3_000_000 } } });
+await new Promise((r) => origSetTimeout(r, 50));
+const hugeDelays = timeouts.slice(beforeHuge).map((entry) => entry.delay).filter((d) => !Number.isFinite(d) || d >= 1000);
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({ nanDelays, hugeDelays }));
+`,
+	);
+
+	assert.deepEqual(report.nanDelays, [], "a NaN refresh interval must not arm a refresh timer");
+	const hugeDelays = report.hugeDelays as number[];
+	assert.equal(hugeDelays.length, 1, `expected one usage timer, got ${JSON.stringify(hugeDelays)}`);
+	// The interval is capped at the setTimeout limit; elapsed time since the last refresh may shave a few ms.
+	assert.ok(
+		hugeDelays[0] > 2_147_000_000 && hugeDelays[0] <= 2_147_483_647,
+		`an oversized interval must arm at the setTimeout limit, got ${hugeDelays[0]}`,
+	);
+});
+
+test("Given a settings edit after load but before the deferred watcher attaches, When the watcher attaches, Then sub-core applies the edit", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import { EventEmitter } from "node:events";
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+initial.behavior.refreshInterval = 60;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+${SUB_CORE_PI_HARNESS}
+createExtension(pi, deps);
+// Loads settings synchronously; the watcher attaches on a later macrotask.
+await new Promise((resolve) => bus.emit("sub-core:request", { type: "state", reply: resolve }));
+const edited = getDefaultSettings();
+edited.behavior.refreshInterval = 120;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(edited, null, 2), "utf8");
+
+await new Promise((r) => setTimeout(r, 300));
+const reply = await new Promise((resolve) => bus.emit("sub-core:request", { includeSettings: true, reply: resolve }));
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({ refreshInterval: reply.settings?.behavior?.refreshInterval }));
+`,
+	);
+
+	assert.equal(report.refreshInterval, 120, "an edit made before the watcher attached must be applied once it attaches");
+});
