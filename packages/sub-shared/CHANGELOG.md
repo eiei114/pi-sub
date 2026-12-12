@@ -1,5 +1,9 @@
 # @eiei114/pi-sub-shared
 
+## 2.10.2
+
+No changes in this release.
+
 ## 2.10.1
 
 ### Patch Changes

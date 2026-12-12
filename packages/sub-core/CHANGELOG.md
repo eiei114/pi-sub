@@ -1,5 +1,17 @@
 # @eiei114/pi-sub-core
 
+## 2.10.2
+
+### Patch Changes
+
+- [#131](https://github.com/eiei114/pi-sub/pull/131) [`807efcf`](https://github.com/eiei114/pi-sub/commit/807efcf8eb663214abc6630fce321071699dff1b) Thanks [@tryingET](https://github.com/tryingET)! - Watch parent directories with `fs.watch` and remove unconditional 2 s / 5 s `setInterval` file pollers in `sub-core` and `sub-bar`, falling back to polling only if `fs.watch` fails, emits an error, or the watched directory is removed or replaced. Also replace 10 s `sub-core` refresh polling loops with exact-delay `setTimeout` timers, attach `error` listeners to file watchers, and clean up `sub-bar`'s settings watcher and timers on `session_shutdown`.
+
+  On file systems where `fs.watch` attaches but does not report changes made by other processes (some network shares, WSL `/mnt/c`, FUSE or container mounts), or when a parent of the agent directory is moved and recreated while Pi runs, settings and cache changes from other Pi sessions are no longer picked up until the next own refresh or restart.
+
+- [#130](https://github.com/eiei114/pi-sub/pull/130) [`527627c`](https://github.com/eiei114/pi-sub/commit/527627c401d7f1998210a0ae620f469d8204b04c) Thanks [@tryingET](https://github.com/tryingET)! - Lazy-load provider implementations, settings UI modules, and on-demand usage modules at runtime instead of eagerly importing all 17 providers and TUI settings screens during extension startup. Cuts `sub-core` and `sub-bar` startup import time significantly with no change to public commands, tools, or event contracts.
+- Updated dependencies [[`ec6cd20`](https://github.com/eiei114/pi-sub/commit/ec6cd20cff2d02b1b137e340db346a656e4b0ea3), [`8391220`](https://github.com/eiei114/pi-sub/commit/8391220ec7f49351bf7dbd4f6558571b3176e386)]:
+  - @eiei114/pi-sub-shared@2.10.2
+
 ## 2.10.1
 
 ### Patch Changes

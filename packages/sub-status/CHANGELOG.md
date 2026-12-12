@@ -1,5 +1,14 @@
 # @eiei114/pi-sub-status
 
+## 2.1.5
+
+### Patch Changes
+
+- [#129](https://github.com/eiei114/pi-sub/pull/129) [`20681bf`](https://github.com/eiei114/pi-sub/commit/20681bf55f0cf40bf30b8740a397a9a0b28196e7) Thanks [@eiei114](https://github.com/eiei114)! - Measure the compact status-line width budget in terminal display columns instead of code points, using `visibleWidth` from the `@earendil-works/pi-tui` peer. Full-width CJK labels now degrade instead of overflowing the terminal, and combining marks or ZWJ emoji sequences no longer force an unnecessary degrade. ASCII outputs, percent top priority, and the empty-string hide behavior are unchanged.
+- Updated dependencies [[`ec6cd20`](https://github.com/eiei114/pi-sub/commit/ec6cd20cff2d02b1b137e340db346a656e4b0ea3), [`807efcf`](https://github.com/eiei114/pi-sub/commit/807efcf8eb663214abc6630fce321071699dff1b), [`527627c`](https://github.com/eiei114/pi-sub/commit/527627c401d7f1998210a0ae620f469d8204b04c), [`8391220`](https://github.com/eiei114/pi-sub/commit/8391220ec7f49351bf7dbd4f6558571b3176e386)]:
+  - @eiei114/pi-sub-core@2.10.2
+  - @eiei114/pi-sub-shared@2.10.2
+
 ## 2.1.4
 
 ### Patch Changes
@@ -32,7 +41,6 @@
 ### Changed
 
 - Update `@earendil-works/pi-*` dependencies to `0.99.1`.
-
 
 ## 2.1.0
 
