@@ -118,6 +118,12 @@ test("fetchUsageEntries bounds in-flight provider fetches to 3 and keeps provide
 		let inFlight = 0;
 		let peak = 0;
 		const gates: Array<() => void> = [];
+		const waitForGateCount = async (expected: number): Promise<void> => {
+			const deadline = Date.now() + 5000;
+			while (gates.length < expected && Date.now() < deadline) {
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			}
+		};
 		const { deps } = createDeps({
 			env: CONCURRENCY_ENV,
 			fetch: async () => {
@@ -133,6 +139,7 @@ test("fetchUsageEntries bounds in-flight provider fetches to 3 and keeps provide
 		});
 
 		const pending = fetchUsageEntries(deps, settings, CONCURRENCY_PROVIDERS);
+		await waitForGateCount(3);
 		await flushMicrotasks();
 		// Promise.all instead of mapWithConcurrency would start all 6 here.
 		assert.equal(gates.length, 3);
@@ -144,6 +151,8 @@ test("fetchUsageEntries bounds in-flight provider fetches to 3 and keeps provide
 			assert.ok(release, "expected another gated fetch to be in flight");
 			release();
 			released += 1;
+			const remaining = CONCURRENCY_PROVIDERS.length - released;
+			await waitForGateCount(Math.min(3, remaining));
 			await flushMicrotasks();
 			assert.ok(inFlight <= 3, `in-flight fetches exceeded the limit: ${inFlight}`);
 		}

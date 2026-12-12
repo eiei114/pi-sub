@@ -29,11 +29,11 @@ export interface UsageUpdate {
 export type UsageUpdateHandler = (update: UsageUpdate) => void;
 
 export function createUsageController(deps: Dependencies) {
-	function isProviderAvailable(
+	async function isProviderAvailable(
 		settings: Settings,
 		provider: ProviderName,
 		options?: { skipCredentials?: boolean }
-	): boolean {
+	): Promise<boolean> {
 		const setting = settings.providers[provider];
 		if (setting.enabled === "off" || setting.enabled === false) return false;
 		if (setting.enabled === "on" || setting.enabled === true) return true;
@@ -41,18 +41,22 @@ export function createUsageController(deps: Dependencies) {
 		return hasProviderCredentials(provider, deps);
 	}
 
-	function getEnabledProviders(settings: Settings): ProviderName[] {
-		return settings.providerOrder.filter((p) => isProviderAvailable(settings, p));
+	async function getEnabledProviders(settings: Settings): Promise<ProviderName[]> {
+		// Check providers concurrently so their lazy modules load in parallel; keep providerOrder.
+		const available = await Promise.all(
+			settings.providerOrder.map((provider) => isProviderAvailable(settings, provider))
+		);
+		return settings.providerOrder.filter((_provider, index) => available[index]);
 	}
 
-	function resolveProvider(
+	async function resolveProvider(
 		ctx: ExtensionContext,
 		settings: Settings,
 		state: UsageControllerState,
 		options?: { skipCredentials?: boolean }
-	): ProviderName | undefined {
+	): Promise<ProviderName | undefined> {
 		const detected = detectProviderFromModel(ctx.model);
-		if (detected && isProviderAvailable(settings, detected, options)) {
+		if (detected && (await isProviderAvailable(settings, detected, options))) {
 			return detected;
 		}
 		return undefined;
@@ -72,7 +76,7 @@ export function createUsageController(deps: Dependencies) {
 		onUpdate: UsageUpdateHandler,
 		options?: { force?: boolean; allowStaleCache?: boolean; forceStatus?: boolean; skipFetch?: boolean }
 	): Promise<void> {
-		const provider = resolveProvider(ctx, settings, state, { skipCredentials: options?.skipFetch });
+		const provider = await resolveProvider(ctx, settings, state, { skipCredentials: options?.skipFetch });
 		if (!provider) {
 			state.currentProvider = undefined;
 			state.cachedUsage = undefined;
@@ -151,7 +155,7 @@ export function createUsageController(deps: Dependencies) {
 		onUpdate: UsageUpdateHandler,
 		options?: { force?: boolean; allowStaleCache?: boolean; skipFetch?: boolean }
 	): Promise<void> {
-		const provider = resolveProvider(ctx, settings, state, { skipCredentials: options?.skipFetch });
+		const provider = await resolveProvider(ctx, settings, state, { skipCredentials: options?.skipFetch });
 		if (!provider) {
 			state.currentProvider = undefined;
 			state.cachedUsage = undefined;
@@ -200,7 +204,7 @@ export function createUsageController(deps: Dependencies) {
 		state: UsageControllerState,
 		onUpdate: UsageUpdateHandler
 	): Promise<void> {
-		const enabledProviders = getEnabledProviders(settings);
+		const enabledProviders = await getEnabledProviders(settings);
 		if (enabledProviders.length === 0) {
 			state.currentProvider = undefined;
 			state.cachedUsage = undefined;

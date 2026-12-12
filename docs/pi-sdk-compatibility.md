@@ -13,10 +13,9 @@ version.
 
 ## What this repository actually uses
 
-`sub-core` and `sub-bar` import `Type` from `typebox` directly (not from
-`@earendil-works/pi-ai`) and only build `Type.Object` / `Type.Optional` /
-`Type.Boolean` tool parameter schemas, which stay inside JSON Schema. `sub-status`
-uses no TypeBox schemas at all.
+`sub-core` declares its tool parameter schema as a plain JSON Schema object and
+imports only the `TSchema` type from `typebox`, so no TypeBox code runs at
+runtime. `sub-bar` and `sub-status` use no TypeBox schemas at all.
 
 Package API inventory on Pi 1.5.0:
 

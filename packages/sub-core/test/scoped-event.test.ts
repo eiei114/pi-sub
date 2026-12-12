@@ -172,6 +172,10 @@ test('initialized scoped events use the existing adapter without shared cache, b
 
 test('shutdown aborts the scoped transport and suppresses an in-flight or retained listener reply', async () => {
 	let transportSignal: AbortSignal | null | undefined;
+	let notifyStarted!: () => void;
+	const transportStarted = new Promise<void>((resolve) => {
+		notifyStarted = resolve;
+	});
 	let release: (response: Response) => void = () => assert.fail('transport not started');
 	let replies = 0;
 	const settings = getDefaultSettings();
@@ -179,6 +183,7 @@ test('shutdown aborts the scoped transport and suppresses an in-flight or retain
 	settings.statusRefresh.refreshInterval = 0;
 	const h = harness(settings, async (_url, init) => {
 		transportSignal = init?.signal;
+		notifyStarted();
 		return new Promise<Response>((resolve) => {
 			release = resolve;
 		});
@@ -192,6 +197,7 @@ test('shutdown aborts the scoped transport and suppresses an in-flight or retain
 			},
 		};
 		const pending = h.invoke(request);
+		await transportStarted;
 		assert.ok(transportSignal && !transportSignal.aborted);
 		await h.shutdown();
 		assert.equal(transportSignal.aborted, true);
