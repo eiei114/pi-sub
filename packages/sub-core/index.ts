@@ -538,7 +538,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (disposed) return;
 		if (settingsWatchStarted) return;
 		settingsWatchStarted = true;
-		if (!settingsSnapshot) captureSettingsSnapshot();
+		// Keep the snapshot taken when settings loaded, even if the file was missing then; capturing
+		// here would treat a file created before the watcher attaches as the baseline.
 		if (tryAttachSettingsWatcher()) {
 			// The watcher attaches a tick after settings load; catch edits made in between.
 			checkSettingsFile(true);

@@ -320,6 +320,40 @@ console.log(JSON.stringify({ intervalDelays, watchersBeforeEdit, watchersAfterAt
 	assert.equal(report.alignmentAfterAttach, "right", "sub-bar must compare settings once after the watcher attaches");
 });
 
+test("Given no settings file at session_start, When one is created before the deferred watcher attaches, Then sub-bar applies it", (t) => {
+	const report = runSubBarProbe(
+		t,
+		`${SUB_BAR_FAKE_WATCH_PRELUDE}
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH, getSettings } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+fs.rmSync(SETTINGS_PATH, { force: true });
+${SUB_BAR_PI_HARNESS}
+createExtension(pi);
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, ctx);
+}
+// The file is created before the deferred watcher attaches, so no watch event reports it.
+const initial = getDefaultSettings();
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify({
+	...initial,
+	display: { ...initial.display, alignment: "right" },
+}, null, 2), "utf8");
+await new Promise((r) => setTimeout(r, 50));
+const alignmentAfterAttach = getSettings().display.alignment;
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, ctx);
+}
+console.log(JSON.stringify({ intervalDelays, alignmentAfterAttach }));
+`,
+	);
+
+	assert.deepEqual(report.intervalDelays, [], `expected zero setInterval pollers, got ${JSON.stringify(report.intervalDelays)}`);
+	assert.equal(report.alignmentAfterAttach, "right", "a settings file created before the watcher attached must be applied");
+});
+
 test("Given an attached settings watcher, When the settings directory is replaced, Then sub-bar detaches the stale watcher and starts fallback polling", (t) => {
 	const report = runSubBarProbe(
 		t,

@@ -648,3 +648,36 @@ console.log(JSON.stringify({ refreshInterval: reply.settings?.behavior?.refreshI
 
 	assert.equal(report.refreshInterval, 120, "an edit made before the watcher attached must be applied once it attaches");
 });
+
+test("Given no settings file at load, When one is created before the deferred watcher attaches, Then sub-core applies it", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import { EventEmitter } from "node:events";
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+fs.rmSync(SETTINGS_PATH, { force: true });
+${SUB_CORE_PI_HARNESS}
+createExtension(pi, deps);
+// Loads default settings synchronously because the file is missing; the watcher attaches later.
+await new Promise((resolve) => bus.emit("sub-core:request", { type: "state", reply: resolve }));
+const created = getDefaultSettings();
+created.behavior.refreshInterval = 120;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(created, null, 2), "utf8");
+
+await new Promise((r) => setTimeout(r, 300));
+const reply = await new Promise((resolve) => bus.emit("sub-core:request", { includeSettings: true, reply: resolve }));
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({ refreshInterval: reply.settings?.behavior?.refreshInterval }));
+`,
+	);
+
+	assert.equal(report.refreshInterval, 120, "a settings file created before the watcher attached must be applied once it attaches");
+});

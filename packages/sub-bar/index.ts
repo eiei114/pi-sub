@@ -522,18 +522,8 @@ export default function createExtension(pi: ExtensionAPI) {
 		if (disposed) return;
 		if (settingsWatchStarted) return;
 		settingsWatchStarted = true;
-		if (!settingsSnapshot) {
-			const content = readSettingsFile();
-			if (content) {
-				settingsSnapshot = content;
-				try {
-					const stat = fs.statSync(SETTINGS_PATH, { throwIfNoEntry: false });
-					if (stat?.mtimeMs) settingsMtimeMs = stat.mtimeMs;
-				} catch {
-					// Ignore
-				}
-			}
-		}
+		// Keep the session_start snapshot, even if the file was missing then; capturing here would
+		// treat a file created before the watcher attaches as the baseline.
 		if (tryAttachSettingsWatcher()) {
 			// The watcher attaches after the session_start snapshot; catch edits made in between.
 			checkSettingsFile(true);
