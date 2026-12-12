@@ -1,82 +1,80 @@
 /**
- * Provider registry - exports all providers
+ * Provider registry - lazily loads provider implementations on demand.
  */
-
-export { AnthropicProvider } from "./impl/anthropic.js";
-export { CopilotProvider } from "./impl/copilot.js";
-export { GeminiProvider } from "./impl/gemini.js";
-export { AntigravityProvider } from "./impl/antigravity.js";
-export { CodexProvider } from "./impl/codex.js";
-export { KiroProvider } from "./impl/kiro.js";
-export { ZaiProvider } from "./impl/zai.js";
-export { KimiCodingProvider } from "./impl/kimi-coding.js";
-export { OpenRouterProvider } from "./impl/openrouter.js";
-export { CursorProvider } from "./impl/cursor.js";
-export { OpenCodeProvider } from "./impl/opencode.js";
-export { OpenDesignProvider } from "./impl/opendesign.js";
-export { CommandCodeProvider } from "./impl/command-code.js";
-export { XaiProvider } from "./impl/xai.js";
-export { DevinProvider } from "./impl/devin.js";
-export { OllamaCloudProvider } from "./impl/ollama-cloud.js";
-export { MetaProvider } from "./impl/meta.js";
 
 import type { Dependencies, ProviderName } from "../types.js";
 import type { UsageProvider } from "../provider.js";
 import { PROVIDERS } from "./metadata.js";
-import { AnthropicProvider } from "./impl/anthropic.js";
-import { CopilotProvider } from "./impl/copilot.js";
-import { GeminiProvider } from "./impl/gemini.js";
-import { AntigravityProvider } from "./impl/antigravity.js";
-import { CodexProvider } from "./impl/codex.js";
-import { KiroProvider } from "./impl/kiro.js";
-import { ZaiProvider } from "./impl/zai.js";
-import { KimiCodingProvider } from "./impl/kimi-coding.js";
-import { OpenRouterProvider } from "./impl/openrouter.js";
-import { CursorProvider } from "./impl/cursor.js";
-import { OpenCodeProvider } from "./impl/opencode.js";
-import { OpenDesignProvider } from "./impl/opendesign.js";
-import { CommandCodeProvider } from "./impl/command-code.js";
-import { XaiProvider } from "./impl/xai.js";
-import { DevinProvider } from "./impl/devin.js";
-import { OllamaCloudProvider } from "./impl/ollama-cloud.js";
-import { MetaProvider } from "./impl/meta.js";
 
-const PROVIDER_FACTORIES: Record<ProviderName, () => UsageProvider> = {
-	anthropic: () => new AnthropicProvider(),
-	copilot: () => new CopilotProvider(),
-	gemini: () => new GeminiProvider(),
-	antigravity: () => new AntigravityProvider(),
-	codex: () => new CodexProvider(),
-	kiro: () => new KiroProvider(),
-	zai: () => new ZaiProvider(),
-	"kimi-coding": () => new KimiCodingProvider(),
-	openrouter: () => new OpenRouterProvider(),
-	cursor: () => new CursorProvider(),
-	opencode: () => new OpenCodeProvider(),
-	opendesign: () => new OpenDesignProvider(),
-	"command-code": () => new CommandCodeProvider(),
-	xai: () => new XaiProvider(),
-	devin: () => new DevinProvider(),
-	"ollama-cloud": () => new OllamaCloudProvider(),
-	meta: () => new MetaProvider(),
+type ProviderFactory = () => UsageProvider;
+type ProviderLoader = () => Promise<ProviderFactory>;
+
+const PROVIDER_LOADERS: Record<ProviderName, ProviderLoader> = {
+	anthropic: () => import("./impl/anthropic.js").then((m) => () => new m.AnthropicProvider()),
+	copilot: () => import("./impl/copilot.js").then((m) => () => new m.CopilotProvider()),
+	gemini: () => import("./impl/gemini.js").then((m) => () => new m.GeminiProvider()),
+	antigravity: () => import("./impl/antigravity.js").then((m) => () => new m.AntigravityProvider()),
+	codex: () => import("./impl/codex.js").then((m) => () => new m.CodexProvider()),
+	kiro: () => import("./impl/kiro.js").then((m) => () => new m.KiroProvider()),
+	zai: () => import("./impl/zai.js").then((m) => () => new m.ZaiProvider()),
+	"kimi-coding": () => import("./impl/kimi-coding.js").then((m) => () => new m.KimiCodingProvider()),
+	openrouter: () => import("./impl/openrouter.js").then((m) => () => new m.OpenRouterProvider()),
+	cursor: () => import("./impl/cursor.js").then((m) => () => new m.CursorProvider()),
+	opencode: () => import("./impl/opencode.js").then((m) => () => new m.OpenCodeProvider()),
+	opendesign: () => import("./impl/opendesign.js").then((m) => () => new m.OpenDesignProvider()),
+	"command-code": () => import("./impl/command-code.js").then((m) => () => new m.CommandCodeProvider()),
+	xai: () => import("./impl/xai.js").then((m) => () => new m.XaiProvider()),
+	devin: () => import("./impl/devin.js").then((m) => () => new m.DevinProvider()),
+	"ollama-cloud": () => import("./impl/ollama-cloud.js").then((m) => () => new m.OllamaCloudProvider()),
+	meta: () => import("./impl/meta.js").then((m) => () => new m.MetaProvider()),
 };
 
-/**
- * Create a provider instance by name
- */
-export function createProvider(name: ProviderName): UsageProvider {
-	return PROVIDER_FACTORIES[name]();
+const loadedFactories = new Map<ProviderName, ProviderFactory>();
+const inflightLoads = new Map<ProviderName, Promise<ProviderFactory>>();
+
+async function loadProviderFactory(name: ProviderName): Promise<ProviderFactory> {
+	const cached = loadedFactories.get(name);
+	if (cached) return cached;
+
+	let pending = inflightLoads.get(name);
+	if (!pending) {
+		pending = PROVIDER_LOADERS[name]()
+			.then((factory) => {
+				loadedFactories.set(name, factory);
+				return factory;
+			})
+			.finally(() => {
+				inflightLoads.delete(name);
+			});
+		inflightLoads.set(name, pending);
+	}
+	return pending;
 }
 
 /**
- * Get all provider instances
+ * Return a provider instance synchronously if its module is already loaded.
  */
-export function getAllProviders(): UsageProvider[] {
-	return PROVIDERS.map((name) => PROVIDER_FACTORIES[name]());
+export function getLoadedProvider(name: ProviderName): UsageProvider | undefined {
+	return loadedFactories.get(name)?.();
 }
 
-export function hasProviderCredentials(name: ProviderName, deps: Dependencies): boolean {
-	const provider = createProvider(name);
+/**
+ * Create a provider instance by name, dynamically importing its module on first use.
+ */
+export async function createProvider(name: ProviderName): Promise<UsageProvider> {
+	const factory = loadedFactories.get(name) ?? (await loadProviderFactory(name));
+	return factory();
+}
+
+/**
+ * Get all provider instances (loads all registered providers on demand).
+ */
+export async function getAllProviders(): Promise<UsageProvider[]> {
+	return Promise.all(PROVIDERS.map((name) => createProvider(name)));
+}
+
+export async function hasProviderCredentials(name: ProviderName, deps: Dependencies): Promise<boolean> {
+	const provider = await createProvider(name);
 	if (provider.hasCredentials) {
 		return provider.hasCredentials(deps);
 	}

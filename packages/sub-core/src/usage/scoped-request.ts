@@ -3,7 +3,7 @@ import type { ScopedUsageResponse } from '@eiei114/pi-sub-shared';
 import type { ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
 import { PROVIDERS, type Dependencies, type ProviderName, type UsageSnapshot } from '../types.js';
 import type { Settings } from '../settings-types.js';
-import { createProvider } from '../providers/registry.js';
+import { createProvider, getLoadedProvider } from '../providers/registry.js';
 import type { UsageProvider } from '../provider.js';
 
 const IDENTITIES: Readonly<Record<string, string>> = Object.freeze({
@@ -30,7 +30,7 @@ export async function readScopedUsage(
 	deps: Dependencies,
 	settings: Settings,
 	lifecycle: AbortSignal,
-	factory: (provider: ProviderName) => UsageProvider = createProvider,
+	factory: (provider: ProviderName) => UsageProvider | Promise<UsageProvider> = createProvider,
 ): Promise<ScopedUsageResponse | undefined> {
 	if (!payload || typeof payload !== 'object') return undefined;
 	const request = payload as { provider?: unknown; signal?: unknown };
@@ -80,7 +80,13 @@ export async function readScopedUsage(
 	};
 	try {
 		check();
-		const adapter = factory(name);
+		const adapterOrPromise =
+			factory === createProvider ? (getLoadedProvider(name) ?? createProvider(name)) : factory(name);
+		const adapter =
+			adapterOrPromise instanceof Promise
+				? await withAbort(adapterOrPromise, signal)
+				: adapterOrPromise;
+		check();
 		const bounded: Dependencies = {
 			...deps,
 			execFileSync: (file, args, options) => deps.execFileSync(file, args, commandOptions(options)),

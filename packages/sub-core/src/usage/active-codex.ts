@@ -2,8 +2,25 @@
 import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Dependencies, UsageSnapshot } from "../types.js";
-import { CodexProvider } from "../providers/impl/codex.js";
 import { noCredentials, fetchFailed } from "../errors.js";
+
+type CodexModule = typeof import("../providers/impl/codex.js");
+let codexModuleCache: CodexModule | undefined;
+let codexModulePromise: Promise<CodexModule> | undefined;
+
+function loadCodexModule(): Promise<CodexModule> {
+	if (codexModuleCache) return Promise.resolve(codexModuleCache);
+	codexModulePromise ??= import("../providers/impl/codex.js")
+		.then((mod) => {
+			codexModuleCache = mod;
+			return mod;
+		})
+		.catch((error) => {
+			codexModulePromise = undefined;
+			throw error;
+		});
+	return codexModulePromise;
+}
 
 export function isActiveCodex(ctx: ExtensionContext): boolean {
 	return /^openai-codex(?:-\d+)?$/.test(ctx.model?.provider ?? "");
@@ -48,7 +65,7 @@ export function createActiveCodexUsage(deps: Dependencies) {
 	let generation = 0;
 	let refreshVersion = 0;
 	let pending: Promise<UsageSnapshot> | undefined;
-	const fetcher = new CodexProvider();
+	let fetcher: InstanceType<CodexModule["CodexProvider"]> | undefined;
 
 	function clear(): void {
 		generation++;
@@ -93,6 +110,9 @@ export function createActiveCodexUsage(deps: Dependencies) {
 				onUpdate(usage);
 				return;
 			}
+			const mod = codexModuleCache ?? (await loadCodexModule());
+			if (!current() || identity !== nextIdentity) return;
+			fetcher ??= new mod.CodexProvider();
 			const request = pending ??= fetcher.fetchUsage(deps, headers);
 			const result = await request;
 			if (!current() || identity !== nextIdentity) return;

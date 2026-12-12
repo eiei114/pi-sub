@@ -18,7 +18,6 @@ import type { KeyId } from "@earendil-works/pi-tui";
 import { formatUsageStatus, formatUsageStatusWithWidth } from "./src/formatting.js";
 import type { ContextInfo } from "./src/formatting.js";
 import { clearSettingsCache, loadSettings, saveSettings, SETTINGS_PATH } from "./src/settings.js";
-import { showSettingsUI } from "./src/settings-ui.js";
 import { decodeDisplayShareString } from "./src/share.js";
 import { upsertDisplayTheme } from "./src/settings/themes.js";
 import { getFallbackCoreSettings } from "./src/core-settings.js";
@@ -904,6 +903,7 @@ export default function createExtension(pi: ExtensionAPI) {
 	pi.registerCommand("sub-bar:settings", {
 		description: "Open sub-bar settings",
 		handler: async (_args, ctx) => {
+			const { showSettingsUI } = await import("./src/settings-ui.js");
 			const newSettings = await showSettingsUI(ctx, {
 				coreSettings,
 				onOpenCoreSettings: async () => {

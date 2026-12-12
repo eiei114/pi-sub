@@ -7,3 +7,4 @@ import "./providers.test.js";
 import "./xai.test.js";
 import "./status.test.js";
 import "./keybindings.test.js";
+import "./lazy-settings-ui.test.js";
