@@ -42,13 +42,11 @@ export function createUsageController(deps: Dependencies) {
 	}
 
 	async function getEnabledProviders(settings: Settings): Promise<ProviderName[]> {
-		const enabled: ProviderName[] = [];
-		for (const provider of settings.providerOrder) {
-			if (await isProviderAvailable(settings, provider)) {
-				enabled.push(provider);
-			}
-		}
-		return enabled;
+		// Check providers concurrently so their lazy modules load in parallel; keep providerOrder.
+		const available = await Promise.all(
+			settings.providerOrder.map((provider) => isProviderAvailable(settings, provider))
+		);
+		return settings.providerOrder.filter((_provider, index) => available[index]);
 	}
 
 	async function resolveProvider(

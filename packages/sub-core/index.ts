@@ -28,6 +28,15 @@ function isActiveCodex(ctx: ExtensionContext): boolean {
 	return /^openai-codex(?:-\d+)?$/.test(ctx.model?.provider ?? "");
 }
 
+/**
+ * Start a fire-and-forget refresh. Refreshes load modules lazily, and a load can reject mid-session
+ * (for example when a package update replaced files). An unhandled rejection would crash Pi's
+ * interactive mode. Failed loads are not cached, so the next refresh retries them.
+ */
+function runInBackground(task: Promise<unknown>): void {
+	task.catch(() => undefined);
+}
+
 function createLazyLoader<T>(load: () => Promise<T>): { get: () => T | undefined; load: () => Promise<T> } {
 	let cached: T | undefined;
 	let pending: Promise<T> | undefined;
@@ -337,7 +346,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 				if (!lastContext) return;
 				const elapsed = lastUsageRefreshAt ? Date.now() - lastUsageRefreshAt : usageIntervalMs + 1;
 				if (elapsed >= usageIntervalMs) {
-					void refresh(lastContext);
+					runInBackground(refresh(lastContext));
 				}
 			}, usageTickMs);
 			usageRefreshInterval.unref?.();
@@ -350,7 +359,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 				if (!lastContext) return;
 				const elapsed = lastStatusRefreshAt ? Date.now() - lastStatusRefreshAt : statusIntervalMs + 1;
 				if (elapsed >= statusIntervalMs) {
-					void refreshStatus(lastContext);
+					runInBackground(refreshStatus(lastContext));
 				}
 			}, statusTickMs);
 			statusRefreshInterval.unref?.();
@@ -380,8 +389,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		setupRefreshInterval();
 		pi.events.emit("sub-core:settings:updated", { settings });
 		if (lastContext) {
-			void refresh(lastContext, { allowStaleCache: true, skipFetch: true });
-			void refreshStatus(lastContext, { allowStaleCache: true, skipFetch: true });
+			runInBackground(refresh(lastContext, { allowStaleCache: true, skipFetch: true }));
+			runInBackground(refreshStatus(lastContext, { allowStaleCache: true, skipFetch: true }));
 		}
 	}
 
@@ -603,7 +612,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (!patch) return;
 		applySettingsPatch(patch);
 		if (lastContext) {
-			void refresh(lastContext);
+			runInBackground(refresh(lastContext));
 		}
 	});
 
@@ -612,10 +621,10 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (!lastContext) return;
 		switch (action.type) {
 			case "refresh":
-				void refresh(lastContext, { force: action.force });
+				runInBackground(refresh(lastContext, { force: action.force }));
 				break;
 			case "cycleProvider":
-				void cycleProvider(lastContext);
+				runInBackground(cycleProvider(lastContext));
 				break;
 		}
 	});
@@ -623,8 +632,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 	pi.on("session_start", async (_event, ctx) => {
 		lastContext = ctx;
 		ensureSettingsLoaded();
-		void refresh(ctx, { allowStaleCache: true, skipFetch: !isActiveCodex(ctx) });
-		void refreshStatus(ctx, { allowStaleCache: true, skipFetch: true });
+		runInBackground(refresh(ctx, { allowStaleCache: true, skipFetch: !isActiveCodex(ctx) }));
+		runInBackground(refreshStatus(ctx, { allowStaleCache: true, skipFetch: true }));
 		pi.events.emit("sub-core:ready", { state: lastState, settings });
 	});
 
@@ -668,8 +677,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 	pi.on("model_select" as unknown as "session_start", async (_event: unknown, ctx: ExtensionContext) => {
 		controllerState.currentProvider = undefined;
 		controllerState.cachedUsage = undefined;
-		void refresh(ctx, { force: true, allowStaleCache: true });
-		void refreshStatus(ctx, { force: true, allowStaleCache: true });
+		runInBackground(refresh(ctx, { force: true, allowStaleCache: true }));
+		runInBackground(refreshStatus(ctx, { force: true, allowStaleCache: true }));
 	});
 
 	pi.on("session_shutdown", async () => {
