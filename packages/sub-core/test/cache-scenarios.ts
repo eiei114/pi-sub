@@ -340,6 +340,117 @@ const SCENARIOS: Record<string, () => Promise<void> | void> = {
 		}
 	},
 
+	async 'watch-initial-reconcile'() {
+		fs.mkdirSync(path.dirname(CACHE_PATH), { recursive: true });
+		// Written before the watcher attaches, so no watch event will ever report it.
+		fs.writeFileSync(
+			CACHE_PATH,
+			JSON.stringify({
+				zai: {
+					fetchedAt: Date.now(),
+					usage: { provider: 'zai', displayName: 'z.ai', windows: [] },
+				},
+			}),
+			'utf-8',
+		);
+
+		const intervalDelays: number[] = [];
+		const origSetInterval = globalThis.setInterval;
+		globalThis.setInterval = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+			intervalDelays.push(Number(delay ?? 0));
+			return origSetInterval(fn, delay, ...args);
+		}) as typeof globalThis.setInterval;
+
+		const providersSeen: string[] = [];
+		const offUpdate = onCacheUpdate((provider) => providersSeen.push(provider));
+		const stop = watchCacheUpdates({ debounceMs: 5 });
+
+		try {
+			await wait(80);
+			assert.deepEqual(intervalDelays, [], 'the initial reconcile must not start a poller');
+			assert.ok(providersSeen.includes('zai'), 'a cache written before attachment must be emitted once');
+			check('watcher emits the existing cache once after attaching', true);
+		} finally {
+			stop();
+			offUpdate();
+			globalThis.setInterval = origSetInterval;
+		}
+	},
+
+	async 'watch-dir-replaced'() {
+		const cacheDir = path.dirname(CACHE_PATH);
+		fs.mkdirSync(cacheDir, { recursive: true });
+		fs.writeFileSync(CACHE_PATH, '{}', 'utf-8');
+
+		const intervalDelays: number[] = [];
+		const origSetInterval = globalThis.setInterval;
+		const origWatch = fs.watch;
+		globalThis.setInterval = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+			intervalDelays.push(Number(delay ?? 0));
+			return origSetInterval(fn, delay, ...args);
+		}) as typeof globalThis.setInterval;
+		// Fake directory watchers that never emit on their own, so the scenario drives events explicitly.
+		const watchers: Array<{ target: string; listener: (eventType: string, filename: string) => void; closed: number }> = [];
+		fs.watch = ((target: fs.PathLike, listener: (eventType: string, filename: string) => void) => {
+			const entry = { target: String(target), listener, closed: 0 };
+			watchers.push(entry);
+			return {
+				close: () => {
+					entry.closed += 1;
+				},
+				unref() {
+					return this;
+				},
+				on() {
+					return this;
+				},
+			};
+		}) as unknown as typeof fs.watch;
+		syncBuiltinESMExports();
+
+		const providersSeen: string[] = [];
+		const offUpdate = onCacheUpdate((provider) => providersSeen.push(provider));
+		const stop = watchCacheUpdates({ debounceMs: 5, pollIntervalMs: 25 });
+
+		try {
+			assert.equal(watchers.length, 1);
+			const first = watchers[0];
+			assert.equal(first.target, cacheDir);
+
+			// An ordinary atomic cache replacement keeps the watcher attached.
+			first.listener('rename', path.basename(CACHE_PATH));
+			assert.equal(first.closed, 0);
+			assert.deepEqual(intervalDelays, []);
+
+			fs.renameSync(cacheDir, `${cacheDir}-replaced`);
+			fs.mkdirSync(cacheDir, { recursive: true });
+			first.listener('rename', path.basename(cacheDir));
+			assert.equal(first.closed, 1, 'directory replacement must close the stale watcher');
+			assert.deepEqual(intervalDelays, [25], 'directory replacement must start fallback polling');
+
+			fs.writeFileSync(
+				CACHE_PATH,
+				JSON.stringify({
+					kimi: {
+						fetchedAt: Date.now(),
+						usage: { provider: 'kimi', displayName: 'Kimi', windows: [] },
+					},
+				}),
+				'utf-8',
+			);
+			await wait(90);
+			assert.ok(providersSeen.includes('kimi'), 'fallback polling must deliver writes in the recreated directory');
+			assert.equal(watchers.length, 2, 'fallback polling must re-attach a watcher to the recreated directory');
+			check('directory replacement detaches the stale watcher and recovers via fallback polling', true);
+		} finally {
+			stop();
+			offUpdate();
+			fs.watch = origWatch;
+			syncBuiltinESMExports();
+			globalThis.setInterval = origSetInterval;
+		}
+	},
+
 	async 'fetch-cache-lock'() {
 		fs.mkdirSync(path.dirname(CACHE_PATH), { recursive: true });
 		fs.writeFileSync(

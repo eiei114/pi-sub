@@ -453,6 +453,20 @@ export default function createExtension(pi: ExtensionAPI) {
 	const settingsFileName = basename(SETTINGS_PATH);
 	const SETTINGS_FALLBACK_POLL_MS = 30_000;
 
+	/**
+	 * Identify a directory by device and inode. A directory `fs.watch` stays attached to the
+	 * original directory when it is removed or replaced, and on Linux it reports only a
+	 * `rename` event, so the watcher compares this identity on `rename` events.
+	 */
+	function readDirectoryIdentity(dir: string): string | undefined {
+		try {
+			const stat = fs.statSync(dir, { throwIfNoEntry: false });
+			return stat?.isDirectory() ? `${stat.dev}:${stat.ino}` : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
 	function startSettingsFallbackPoll(): void {
 		if (disposed || settingsPoll) return;
 		settingsPoll = setInterval(() => {
@@ -467,23 +481,36 @@ export default function createExtension(pi: ExtensionAPI) {
 		settingsPoll.unref?.();
 	}
 
+	function detachSettingsWatcher(target: fs.FSWatcher): void {
+		target.close();
+		if (settingsWatcher === target) {
+			settingsWatcher = undefined;
+			startSettingsFallbackPoll();
+		}
+	}
+
 	function tryAttachSettingsWatcher(): boolean {
 		if (disposed || settingsWatcher) return Boolean(settingsWatcher);
+		const watchedDirIdentity = readDirectoryIdentity(settingsDir);
 		try {
-			const nextWatcher = fs.watch(settingsDir, (_eventType, filename) => {
+			const nextWatcher = fs.watch(settingsDir, (eventType, filename) => {
 				if (disposed) return;
 				const changed = filename?.toString();
+				if (
+					eventType === "rename"
+					&& changed !== settingsFileName
+					&& watchedDirIdentity !== undefined
+					&& readDirectoryIdentity(settingsDir) !== watchedDirIdentity
+				) {
+					// The settings directory was removed or replaced; this watcher no longer sees it.
+					detachSettingsWatcher(nextWatcher);
+					return;
+				}
 				if (changed && changed !== settingsFileName) return;
 				scheduleSettingsRefresh();
 			});
 			nextWatcher.unref?.();
-			nextWatcher.on?.("error", () => {
-				nextWatcher.close();
-				if (settingsWatcher === nextWatcher) {
-					settingsWatcher = undefined;
-					startSettingsFallbackPoll();
-				}
-			});
+			nextWatcher.on?.("error", () => detachSettingsWatcher(nextWatcher));
 			settingsWatcher = nextWatcher;
 			return true;
 		} catch {
@@ -508,7 +535,10 @@ export default function createExtension(pi: ExtensionAPI) {
 				}
 			}
 		}
-		if (!tryAttachSettingsWatcher()) {
+		if (tryAttachSettingsWatcher()) {
+			// The watcher attaches after the session_start snapshot; catch edits made in between.
+			checkSettingsFile(true);
+		} else {
 			startSettingsFallbackPoll();
 		}
 	}

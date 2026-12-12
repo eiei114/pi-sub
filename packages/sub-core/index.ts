@@ -15,6 +15,7 @@ import { fetchUsageEntries, getCachedUsageEntries } from "./src/usage/fetch.js";
 import { onCacheSnapshot, onCacheUpdate, watchCacheUpdates, type Cache } from "./src/cache.js";
 import { isExpectedMissingData } from "./src/errors.js";
 import { prioritizeWindowsForModel } from "./src/utils.js";
+import { readDirectoryIdentity } from "./src/dir-identity.js";
 
 import { clearSettingsCache, loadSettings, saveSettings, SETTINGS_PATH } from "./src/settings.js";
 import { showSettingsUI } from "./src/settings-ui.js";
@@ -273,13 +274,15 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 	): void {
 		if (intervalMs <= 0 || disposed) return;
 		const isStale = () => disposed || scheduleVersion !== refreshScheduleVersion;
+		const coldStartDelayMs = Math.min(intervalMs, 10_000);
 		const arm = (delayMs: number): void => {
 			if (isStale()) return;
 			const timer = setTimeout(() => {
 				setTimer(undefined);
 				if (isStale()) return;
 				if (!lastContext) {
-					arm(intervalMs);
+					// Keep the <=10s cold-start deadline when the session context arrives late.
+					arm(coldStartDelayMs);
 					return;
 				}
 				const lastAt = getLastAt();
@@ -300,7 +303,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		const lastAt = getLastAt();
 		const initialDelay = lastAt > 0
 			? Math.max(1, intervalMs - (Date.now() - lastAt))
-			: Math.min(intervalMs, 10_000);
+			: coldStartDelayMs;
 		arm(initialDelay);
 	}
 
@@ -420,23 +423,36 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		settingsPoll.unref?.();
 	}
 
+	function detachSettingsWatcher(target: fs.FSWatcher): void {
+		target.close();
+		if (settingsWatcher === target) {
+			settingsWatcher = undefined;
+			startSettingsFallbackPoll();
+		}
+	}
+
 	function tryAttachSettingsWatcher(): boolean {
 		if (disposed || settingsWatcher) return Boolean(settingsWatcher);
+		const watchedDirIdentity = readDirectoryIdentity(settingsDir);
 		try {
-			const nextWatcher = fs.watch(settingsDir, (_eventType, filename) => {
+			const nextWatcher = fs.watch(settingsDir, (eventType, filename) => {
 				if (disposed) return;
 				const changed = filename?.toString();
+				if (
+					eventType === "rename"
+					&& changed !== settingsFileName
+					&& watchedDirIdentity !== undefined
+					&& readDirectoryIdentity(settingsDir) !== watchedDirIdentity
+				) {
+					// The settings directory was removed or replaced; this watcher no longer sees it.
+					detachSettingsWatcher(nextWatcher);
+					return;
+				}
 				if (changed && changed !== settingsFileName) return;
 				scheduleSettingsRefresh();
 			});
 			nextWatcher.unref?.();
-			nextWatcher.on?.("error", () => {
-				nextWatcher.close();
-				if (settingsWatcher === nextWatcher) {
-					settingsWatcher = undefined;
-					startSettingsFallbackPoll();
-				}
-			});
+			nextWatcher.on?.("error", () => detachSettingsWatcher(nextWatcher));
 			settingsWatcher = nextWatcher;
 			return true;
 		} catch {

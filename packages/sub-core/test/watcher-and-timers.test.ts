@@ -398,3 +398,139 @@ console.log(JSON.stringify({
 	);
 	assert.equal(report.hasExactShortReschedule, true, "post-refresh timer must reschedule at exact intervalMs (60ms)");
 });
+
+const SUB_CORE_PI_HARNESS = `
+const bus = new EventEmitter();
+const lifecycle = new Map();
+const pi = {
+	events: {
+		on: (event, fn) => { bus.on(event, fn); return () => bus.off(event, fn); },
+		emit: (event, payload) => bus.emit(event, payload),
+	},
+	on: (event, fn) => {
+		const list = lifecycle.get(event) ?? [];
+		list.push(fn);
+		lifecycle.set(event, list);
+	},
+	registerCommand: () => {},
+	registerTool: () => {},
+};
+const deps = {
+	fetch: async () => Response.json({}),
+	readFile: () => undefined,
+	fileExists: () => false,
+	execFileSync: () => "",
+	execFileSyncWithStderr: () => ({ stdout: "", stderr: "" }),
+	homedir: () => process.env.HOME,
+	env: {},
+};
+`;
+
+test("Given an attached settings watcher, When the settings directory is replaced, Then sub-core detaches the stale watcher and starts fallback polling", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+
+const intervalDelays = [];
+const origSetInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, delay, ...args) => {
+	intervalDelays.push(Number(delay ?? 0));
+	return origSetInterval(fn, delay, ...args);
+};
+
+// Fake directory watchers that never emit on their own, so the test drives events explicitly.
+const watchers = [];
+fs.watch = (target, listener) => {
+	const watcher = new EventEmitter();
+	watcher.target = String(target);
+	watcher.listener = listener;
+	watcher.closed = 0;
+	watcher.close = () => { watcher.closed += 1; };
+	watcher.unref = () => watcher;
+	watchers.push(watcher);
+	return watcher;
+};
+syncBuiltinESMExports();
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+initial.behavior.refreshInterval = 0;
+initial.statusRefresh.refreshInterval = 0;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+${SUB_CORE_PI_HARNESS}
+createExtension(pi, deps);
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, { model: undefined, hasUI: false });
+}
+await new Promise((r) => setTimeout(r, 30));
+
+const settingsDir = path.dirname(SETTINGS_PATH);
+const watcher = watchers.find((w) => w.target === settingsDir);
+// An ordinary atomic replacement of the settings file keeps the watcher attached.
+watcher.listener("rename", path.basename(SETTINGS_PATH));
+const afterFileRename = { closed: watcher.closed, intervalDelays: [...intervalDelays] };
+
+fs.renameSync(settingsDir, settingsDir + "-replaced");
+fs.mkdirSync(settingsDir);
+watcher.listener("rename", path.basename(settingsDir));
+const afterDirReplace = { closed: watcher.closed, intervalDelays: [...intervalDelays] };
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({ afterFileRename, afterDirReplace }));
+`,
+	);
+
+	assert.deepEqual(report.afterFileRename, { closed: 0, intervalDelays: [] }, "a settings-file rename must not detach the watcher");
+	assert.deepEqual(report.afterDirReplace, { closed: 1, intervalDelays: [30_000] }, "directory replacement must close the watcher and start fallback polling");
+});
+
+test("Given settings load before any session context, When the cold-start refresh timer fires without context, Then it re-arms within the 10s cold-start deadline", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import { EventEmitter } from "node:events";
+
+const timeouts = [];
+const origSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, delay, ...args) => {
+	timeouts.push({ fn, delay: Number(delay ?? 0) });
+	return origSetTimeout(fn, delay, ...args);
+};
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+initial.behavior.refreshInterval = 60;
+initial.statusRefresh.refreshInterval = 0;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+${SUB_CORE_PI_HARNESS}
+createExtension(pi, deps);
+// A sub-core:request loads settings and arms refresh timers before session_start provides a context.
+await new Promise((resolve) => bus.emit("sub-core:request", { type: "state", reply: resolve }));
+const coldTimers = timeouts.filter((entry) => entry.delay >= 1000);
+const beforeFire = timeouts.length;
+coldTimers[0]?.fn();
+const rearmDelays = timeouts.slice(beforeFire).map((entry) => entry.delay);
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({ coldDelays: coldTimers.map((entry) => entry.delay), rearmDelays }));
+`,
+	);
+
+	assert.deepEqual(report.coldDelays, [10_000], "settings load must arm one usage timer at the cold-start delay");
+	assert.deepEqual(report.rearmDelays, [10_000], "a context-less cold-start tick must re-arm at <=10s, not the full interval");
+});

@@ -222,3 +222,138 @@ console.log(JSON.stringify({ intervalDelays, cleared }));
 	assert.ok(delays.length >= 1, "sub-bar fallback poller must activate when fs.watch throws");
 	assert.ok(Number(report.cleared) >= delays.length, "sub-bar session_shutdown must clear fallback poller");
 });
+
+const SUB_BAR_FAKE_WATCH_PRELUDE = `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+
+const intervalDelays = [];
+const origSetInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, delay, ...args) => {
+	intervalDelays.push(Number(delay ?? 0));
+	return origSetInterval(fn, delay, ...args);
+};
+
+// Fake directory watchers that never emit on their own, so each test drives events explicitly.
+const watchers = [];
+fs.watch = (target, listener) => {
+	const watcher = new EventEmitter();
+	watcher.target = String(target);
+	watcher.listener = listener;
+	watcher.closed = 0;
+	watcher.close = () => { watcher.closed += 1; };
+	watcher.unref = () => watcher;
+	watchers.push(watcher);
+	return watcher;
+};
+syncBuiltinESMExports();
+`;
+
+const SUB_BAR_PI_HARNESS = `
+const bus = new EventEmitter();
+const lifecycle = new Map();
+const pi = {
+	events: {
+		on: (event, fn) => { bus.on(event, fn); return () => bus.off(event, fn); },
+		emit: (event, payload) => bus.emit(event, payload),
+	},
+	on: (event, fn) => {
+		const list = lifecycle.get(event) ?? [];
+		list.push(fn);
+		lifecycle.set(event, list);
+	},
+	registerCommand: () => {},
+	registerTool: () => {},
+	registerShortcut: () => {},
+	sendMessage: () => {},
+};
+bus.on("sub-core:request", (req) => req?.reply?.({ state: {} }));
+const ctx = {
+	hasUI: true,
+	cwd: process.cwd(),
+	model: undefined,
+	ui: {
+		notify: () => {},
+		setWidget: () => {},
+		setStatus: () => {},
+	},
+};
+`;
+
+test("Given settings change between the session_start snapshot and deferred watcher attachment, When the watcher attaches, Then sub-bar applies the change without a poller", (t) => {
+	const report = runSubBarProbe(
+		t,
+		`${SUB_BAR_FAKE_WATCH_PRELUDE}
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH, getSettings } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+${SUB_BAR_PI_HARNESS}
+createExtension(pi);
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, ctx);
+}
+// The watcher attaches on a deferred timer; this edit lands before it and emits no watch event.
+const watchersBeforeEdit = watchers.length;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify({
+	...initial,
+	display: { ...initial.display, alignment: "right" },
+}, null, 2), "utf8");
+await new Promise((r) => setTimeout(r, 50));
+const alignmentAfterAttach = getSettings().display.alignment;
+const watchersAfterAttach = watchers.length;
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, ctx);
+}
+console.log(JSON.stringify({ intervalDelays, watchersBeforeEdit, watchersAfterAttach, alignmentAfterAttach }));
+`,
+	);
+
+	assert.equal(report.watchersBeforeEdit, 0, "the settings watcher must attach after session_start returns");
+	assert.equal(report.watchersAfterAttach, 1);
+	assert.deepEqual(report.intervalDelays, [], `expected zero setInterval pollers, got ${JSON.stringify(report.intervalDelays)}`);
+	assert.equal(report.alignmentAfterAttach, "right", "sub-bar must compare settings once after the watcher attaches");
+});
+
+test("Given an attached settings watcher, When the settings directory is replaced, Then sub-bar detaches the stale watcher and starts fallback polling", (t) => {
+	const report = runSubBarProbe(
+		t,
+		`${SUB_BAR_FAKE_WATCH_PRELUDE}
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(getDefaultSettings(), null, 2), "utf8");
+${SUB_BAR_PI_HARNESS}
+createExtension(pi);
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, ctx);
+}
+await new Promise((r) => setTimeout(r, 30));
+
+const settingsDir = path.dirname(SETTINGS_PATH);
+const watcher = watchers.find((w) => w.target === settingsDir);
+// An ordinary atomic replacement of the settings file keeps the watcher attached.
+watcher.listener("rename", path.basename(SETTINGS_PATH));
+const afterFileRename = { closed: watcher.closed, intervalDelays: [...intervalDelays] };
+
+fs.renameSync(settingsDir, settingsDir + "-replaced");
+fs.mkdirSync(settingsDir);
+watcher.listener("rename", path.basename(settingsDir));
+const afterDirReplace = { closed: watcher.closed, intervalDelays: [...intervalDelays] };
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, ctx);
+}
+console.log(JSON.stringify({ afterFileRename, afterDirReplace }));
+`,
+	);
+
+	assert.deepEqual(report.afterFileRename, { closed: 0, intervalDelays: [] }, "a settings-file rename must not detach the watcher");
+	assert.deepEqual(report.afterDirReplace, { closed: 1, intervalDelays: [30_000] }, "directory replacement must close the watcher and start fallback polling");
+});

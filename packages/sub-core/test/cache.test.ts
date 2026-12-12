@@ -69,6 +69,14 @@ test('watchCacheUpdates falls back safely to polling when fs.watch fails', () =>
 	runIsolated('watch-fallback-on-error');
 });
 
+test('watchCacheUpdates emits the existing cache once after the watcher attaches', () => {
+	runIsolated('watch-initial-reconcile');
+});
+
+test('watchCacheUpdates falls back to polling when the cache directory is replaced', () => {
+	runIsolated('watch-dir-replaced');
+});
+
 test('fetchWithCache skips duplicate fetch when the isolated lock is unavailable', () => {
 	runIsolated('fetch-cache-lock');
 });

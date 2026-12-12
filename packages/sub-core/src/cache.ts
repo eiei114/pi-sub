@@ -17,6 +17,7 @@ import {
 	getLegacyCachePath,
 } from "./paths.js";
 import { tryAcquireFileLock, releaseFileLock, waitForLockRelease } from "./storage/lock.js";
+import { readDirectoryIdentity } from "./dir-identity.js";
 
 /**
  * Cache entry for a provider
@@ -376,12 +377,31 @@ export function watchCacheUpdates(options?: CacheWatchOptions): () => void {
 		pollTimer.unref?.();
 	};
 
+	const detachWatcher = (target: fs.FSWatcher) => {
+		target.close();
+		if (watcher === target) {
+			watcher = undefined;
+			startFallbackPoll();
+		}
+	};
+
 	const tryAttachWatcher = (): boolean => {
 		if (stopped || watcher) return Boolean(watcher);
+		const watchedDirIdentity = readDirectoryIdentity(cacheDir);
 		try {
-			const nextWatcher = fs.watch(cacheDir, (_eventType, filename) => {
+			const nextWatcher = fs.watch(cacheDir, (eventType, filename) => {
 				if (stopped) return;
 				const changed = filename?.toString();
+				if (
+					eventType === "rename"
+					&& changed !== cacheFileName
+					&& watchedDirIdentity !== undefined
+					&& readDirectoryIdentity(cacheDir) !== watchedDirIdentity
+				) {
+					// The cache directory was removed or replaced; this watcher no longer sees it.
+					detachWatcher(nextWatcher);
+					return;
+				}
 				if (changed && changed !== cacheFileName) {
 					if (changed === lockFileName && lockDeferred && !fs.existsSync(LOCK_PATH)) {
 						scheduleEmit();
@@ -391,13 +411,7 @@ export function watchCacheUpdates(options?: CacheWatchOptions): () => void {
 				scheduleEmit();
 			});
 			nextWatcher.unref?.();
-			nextWatcher.on?.("error", () => {
-				nextWatcher.close();
-				if (watcher === nextWatcher) {
-					watcher = undefined;
-					startFallbackPoll();
-				}
-			});
+			nextWatcher.on?.("error", () => detachWatcher(nextWatcher));
 			watcher = nextWatcher;
 			return true;
 		} catch {
@@ -406,7 +420,10 @@ export function watchCacheUpdates(options?: CacheWatchOptions): () => void {
 		}
 	};
 
-	if (!tryAttachWatcher()) {
+	if (tryAttachWatcher()) {
+		// Deliver cache writes that landed before the watcher attached.
+		scheduleEmit();
+	} else {
 		startFallbackPoll();
 	}
 
