@@ -86,7 +86,7 @@ export async function refreshStatusForProvider(
 	if (enabledSetting === "off" || enabledSetting === false) {
 		return undefined;
 	}
-	if (enabledSetting === "auto" && !hasProviderCredentials(provider, deps)) {
+	if (enabledSetting === "auto" && !(await hasProviderCredentials(provider, deps))) {
 		return undefined;
 	}
 	if (!settings.providers[provider].fetchStatus) {
@@ -95,7 +95,7 @@ export async function refreshStatusForProvider(
 
 	const cache = readCache();
 	const entry = cache[provider];
-	const providerInstance = createProvider(provider);
+	const providerInstance = await createProvider(provider);
 	const shouldFetch = providerHasStatus(provider, providerInstance) && shouldRefreshStatus(settings, entry, options);
 	if (!shouldFetch) {
 		return entry?.status;
@@ -115,7 +115,7 @@ export async function fetchUsageForProvider(
 	if (enabledSetting === "off" || enabledSetting === false) {
 		return {};
 	}
-	if (enabledSetting === "auto" && !hasProviderCredentials(provider, deps)) {
+	if (enabledSetting === "auto" && !(await hasProviderCredentials(provider, deps))) {
 		return {};
 	}
 
@@ -128,7 +128,7 @@ export async function fetchUsageForProvider(
 		const usage = { ...cachedEntry.usage, status: cachedEntry.status } as UsageSnapshot;
 		return { usage, status: cachedEntry.status };
 	}
-	const providerInstance = createProvider(provider);
+	const providerInstance = await createProvider(provider);
 	const shouldFetchStatus = Boolean(options?.forceStatus)
 		&& settings.providers[provider].fetchStatus
 		&& providerHasStatus(provider, providerInstance);

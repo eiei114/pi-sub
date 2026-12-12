@@ -8,3 +8,4 @@ import "./xai.test.js";
 import "./status.test.js";
 import "./keybindings.test.js";
 import "./settings-watch.test.js";
+import "./lazy-settings-ui.test.js";

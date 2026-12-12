@@ -3,26 +3,62 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import type { TSchema } from "typebox";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Dependencies, ProviderName, SubCoreState, UsageSnapshot } from "./src/types.js";
 import { getDefaultSettings, type Settings } from "./src/settings-types.js";
 import type { ProviderUsageEntry } from "./src/usage/types.js";
+import type { UsageUpdate } from "./src/usage/controller.js";
 import { createDefaultDependencies } from "./src/dependencies.js";
-import { createUsageController, type UsageUpdate } from "./src/usage/controller.js";
-import { fetchUsageEntries, getCachedUsageEntries } from "./src/usage/fetch.js";
 import { onCacheSnapshot, onCacheUpdate, watchCacheUpdates, type Cache } from "./src/cache.js";
 import { isExpectedMissingData } from "./src/errors.js";
 import { prioritizeWindowsForModel } from "./src/utils.js";
 import { readDirectoryIdentity } from "./src/dir-identity.js";
 
 import { clearSettingsCache, loadSettings, saveSettings, SETTINGS_PATH } from "./src/settings.js";
-import { showSettingsUI } from "./src/settings-ui.js";
 import { SCOPED_USAGE_EVENT, type ScopedUsageRequest } from "@eiei114/pi-sub-shared";
-import { readScopedUsage } from "./src/usage/scoped-request.js";
-import { createActiveCodexUsage, isActiveCodex } from "./src/usage/active-codex.js";
-import { refreshStatusForProvider } from "./src/usage/fetch.js";
+
+const FORCE_REFRESH_PARAMETERS = {
+	type: "object",
+	properties: {
+		force: { type: "boolean", description: "Force refresh" },
+	},
+} as unknown as TSchema;
+
+function isActiveCodex(ctx: ExtensionContext): boolean {
+	return /^openai-codex(?:-\d+)?$/.test(ctx.model?.provider ?? "");
+}
+
+/**
+ * Start a fire-and-forget refresh. Refreshes load modules lazily, and a load can reject mid-session
+ * (for example when a package update replaced files). An unhandled rejection would crash Pi's
+ * interactive mode. Failed loads are not cached, so the next refresh retries them.
+ */
+function runInBackground(task: Promise<unknown>): void {
+	task.catch(() => undefined);
+}
+
+function createLazyLoader<T>(load: () => Promise<T>): { get: () => T | undefined; load: () => Promise<T> } {
+	let cached: T | undefined;
+	let pending: Promise<T> | undefined;
+	return {
+		get: () => cached,
+		load: () => {
+			if (cached) return Promise.resolve(cached);
+			pending ??= load()
+				.then((value) => {
+					cached = value;
+					return value;
+				})
+				.catch((error) => {
+					pending = undefined;
+					throw error;
+				});
+			return pending;
+		},
+	};
+}
 
 type SubCoreRequest =
 	| {
@@ -116,8 +152,15 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		}));
 	}
 
-	const controller = createUsageController(deps);
-	const activeCodex = createActiveCodexUsage(deps);
+	const controllerLoader = createLazyLoader(() =>
+		import("./src/usage/controller.js").then(({ createUsageController }) => createUsageController(deps)),
+	);
+	const fetchModuleLoader = createLazyLoader(() => import("./src/usage/fetch.js"));
+	const activeCodexLoader = createLazyLoader(() =>
+		import("./src/usage/active-codex.js").then(({ createActiveCodexUsage }) => createActiveCodexUsage(deps)),
+	);
+	const scopedRequestLoader = createLazyLoader(() => import("./src/usage/scoped-request.js"));
+
 	let selectionVersion = 0;
 	let selection: string | undefined;
 	function selectContext(ctx: ExtensionContext): void {
@@ -125,7 +168,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (selection !== next) {
 			selection = next;
 			selectionVersion++;
-			activeCodex.clear();
+			activeCodexLoader.get()?.clear();
 		}
 		lastContext = ctx;
 	}
@@ -155,9 +198,11 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		const ttlMs = settings.behavior.refreshInterval * 1000;
 		const now = Date.now();
 		const entries: ProviderUsageEntry[] = [];
+		const activeCodex = activeCodexLoader.get();
+		const codexScoped = Boolean(activeCodex?.provider) || Boolean(lastContext && isActiveCodex(lastContext));
 		for (const provider of settings.providerOrder) {
-			if (provider === "codex" && activeCodex.provider) {
-				if (activeCodex.usage) entries.push({ provider, usage: activeCodex.usage });
+			if (provider === "codex" && codexScoped) {
+				if (activeCodex?.usage) entries.push({ provider, usage: activeCodex.usage });
 				continue;
 			}
 			const entry = cache[provider];
@@ -176,7 +221,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 	});
 
 	const unsubscribeCache = onCacheUpdate((provider, entry) => {
-		if (provider === "codex" && activeCodex.provider) return;
+		if (provider === "codex" && (activeCodexLoader.get()?.provider || (lastContext && isActiveCodex(lastContext)))) return;
 		if (!controllerState.currentProvider || provider !== controllerState.currentProvider) return;
 		const usage = entry?.usage ? { ...entry.usage, status: entry.status } : undefined;
 		controllerState.cachedUsage = usage;
@@ -210,12 +255,14 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 				if (enabled === "off" || enabled === false) {
 					controllerState.currentProvider = undefined;
 					controllerState.cachedUsage = undefined;
-					activeCodex.clear();
+					activeCodexLoader.get()?.clear();
 					emitCurrentUpdate();
 					return;
 				}
+				const codex = activeCodexLoader.get() ?? (await activeCodexLoader.load());
+				if (disposed || version !== selectionVersion) return;
 				controllerState.currentProvider = "codex";
-				await activeCodex.refresh(ctx, settings.behavior.refreshInterval * 1000,
+				await codex.refresh(ctx, settings.behavior.refreshInterval * 1000,
 					settings.behavior.minRefreshInterval * 1000, (usage) => {
 						if (version !== selectionVersion) return;
 						controllerState.cachedUsage = usage;
@@ -223,6 +270,14 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 					}, options);
 				return;
 			}
+			if (!ctx.model) {
+				controllerState.currentProvider = undefined;
+				controllerState.cachedUsage = undefined;
+				emitCurrentUpdate();
+				return;
+			}
+			const controller = controllerLoader.get() ?? (await controllerLoader.load());
+			if (disposed || version !== selectionVersion) return;
 			await controller.refresh(ctx, settings, controllerState, (update) => {
 				if (version === selectionVersion) emitUpdate(update);
 			}, options);
@@ -244,12 +299,23 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		try {
 			if (isActiveCodex(ctx)) {
 				if (options?.skipFetch) return;
+				const { refreshStatusForProvider } = fetchModuleLoader.get() ?? (await fetchModuleLoader.load());
+				if (disposed || version !== selectionVersion) return;
 				const status = await refreshStatusForProvider(deps, settings, "codex", options);
-				if (version === selectionVersion && activeCodex.usage) {
-					emitCurrentUpdate("codex", { ...activeCodex.usage, status });
+				const codex = activeCodexLoader.get();
+				if (version === selectionVersion && codex?.usage) {
+					emitCurrentUpdate("codex", { ...codex.usage, status });
 				}
 				return;
 			}
+			if (!ctx.model) {
+				controllerState.currentProvider = undefined;
+				controllerState.cachedUsage = undefined;
+				emitCurrentUpdate();
+				return;
+			}
+			const controller = controllerLoader.get() ?? (await controllerLoader.load());
+			if (disposed || version !== selectionVersion) return;
 			await controller.refreshStatus(ctx, settings, controllerState, (update) => {
 				if (version === selectionVersion) emitUpdate(update);
 			}, options);
@@ -262,6 +328,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 
 	async function cycleProvider(ctx: ExtensionContext): Promise<void> {
 		ensureSettingsLoaded();
+		const controller = controllerLoader.get() ?? (await controllerLoader.load());
+		if (disposed) return;
 		await controller.cycleProvider(ctx, settings, controllerState, emitUpdate);
 	}
 
@@ -288,11 +356,11 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 				const lastAt = getLastAt();
 				const elapsed = lastAt > 0 ? Date.now() - lastAt : intervalMs;
 				if (elapsed >= intervalMs) {
-					void run(lastContext).finally(() => {
+					runInBackground(run(lastContext).finally(() => {
 						if (!isStale()) {
 							arm(intervalMs);
 						}
-					});
+					}));
 				} else {
 					arm(Math.max(1, intervalMs - elapsed));
 				}
@@ -366,8 +434,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		setupRefreshInterval();
 		pi.events.emit("sub-core:settings:updated", { settings });
 		if (lastContext) {
-			void refresh(lastContext, { allowStaleCache: true, skipFetch: true });
-			void refreshStatus(lastContext, { allowStaleCache: true, skipFetch: true });
+			runInBackground(refresh(lastContext, { allowStaleCache: true, skipFetch: true }));
+			runInBackground(refreshStatus(lastContext, { allowStaleCache: true, skipFetch: true }));
 		}
 	}
 
@@ -484,15 +552,17 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 
 	async function getEntries(force?: boolean): Promise<ProviderUsageEntry[]> {
 		ensureSettingsLoaded();
+		const [controller, fetchMod] = await Promise.all([controllerLoader.load(), fetchModuleLoader.load()]);
 		const scopedCodex = lastContext && isActiveCodex(lastContext);
-		const enabledProviders = controller.getEnabledProviders(settings)
+		const enabledProviders = (await controller.getEnabledProviders(settings))
 			.filter((provider) => !scopedCodex || provider !== "codex");
 		const entries = force
-			? await fetchUsageEntries(deps, settings, enabledProviders, { force: true })
-			: await getCachedUsageEntries(enabledProviders, settings);
+			? await fetchMod.fetchUsageEntries(deps, settings, enabledProviders, { force: true })
+			: await fetchMod.getCachedUsageEntries(enabledProviders, settings);
 		if (lastContext && isActiveCodex(lastContext)) {
 			if (force) await refresh(lastContext, { force });
-			if (activeCodex.usage) entries.push({ provider: "codex", usage: activeCodex.usage });
+			const codex = activeCodexLoader.get();
+			if (codex?.usage) entries.push({ provider: "codex", usage: codex.usage });
 		}
 		return entries;
 	}
@@ -502,9 +572,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 			name,
 			label: "Sub Usage",
 			description: "Refresh and return the latest subscription usage snapshot.",
-			parameters: Type.Object({
-				force: Type.Optional(Type.Boolean({ description: "Force refresh" })),
-			}),
+			parameters: FORCE_REFRESH_PARAMETERS,
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 				const { force } = params as { force?: boolean };
 				await refresh(ctx, { force: force ?? true });
@@ -522,9 +590,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 			name,
 			label: "Sub All Usage",
 			description: "Refresh and return usage snapshots for all enabled providers.",
-			parameters: Type.Object({
-				force: Type.Optional(Type.Boolean({ description: "Force refresh" })),
-			}),
+			parameters: FORCE_REFRESH_PARAMETERS,
 			async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 				const { force } = params as { force?: boolean };
 				const entries = await getEntries(force ?? true);
@@ -582,6 +648,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 				}
 			};
 
+			const { showSettingsUI } = await import("./src/settings-ui.js");
 			const newSettings = await showSettingsUI(ctx, handleSettingsChange);
 			settings = newSettings;
 			applySettingsPatch(newSettings);
@@ -606,11 +673,21 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 			} catch { /* Consumer callback. */ }
 			return;
 		}
-		const response = await readScopedUsage(request, deps, settings, scopedLifecycle.signal);
-		if (!scopedLifecycle.signal.aborted && response) {
-			try {
-				request.reply(response);
-			} catch { /* Consumers own their callback failures. */ }
+		try {
+			const { readScopedUsage } = scopedRequestLoader.get() ?? (await scopedRequestLoader.load());
+			if (scopedLifecycle.signal.aborted || disposed) return;
+			const response = await readScopedUsage(request, deps, settings, scopedLifecycle.signal);
+			if (!scopedLifecycle.signal.aborted && !disposed && response) {
+				try {
+					request.reply(response);
+				} catch { /* Consumers own their callback failures. */ }
+			}
+		} catch {
+			if (!scopedLifecycle.signal.aborted && !disposed) {
+				try {
+					request.reply({ version: 1, provider: request.provider, error: { code: "FETCH_FAILED" } });
+				} catch { /* Consumer callback. */ }
+			}
 		}
 	});
 
@@ -636,7 +713,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (!patch) return;
 		applySettingsPatch(patch);
 		if (lastContext) {
-			void refresh(lastContext);
+			runInBackground(refresh(lastContext));
 		}
 	});
 
@@ -645,10 +722,10 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (!lastContext) return;
 		switch (action.type) {
 			case "refresh":
-				void refresh(lastContext, { force: action.force });
+				runInBackground(refresh(lastContext, { force: action.force }));
 				break;
 			case "cycleProvider":
-				void cycleProvider(lastContext);
+				runInBackground(cycleProvider(lastContext));
 				break;
 		}
 	});
@@ -656,8 +733,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 	pi.on("session_start", async (_event, ctx) => {
 		lastContext = ctx;
 		ensureSettingsLoaded();
-		void refresh(ctx, { allowStaleCache: true, skipFetch: !isActiveCodex(ctx) });
-		void refreshStatus(ctx, { allowStaleCache: true, skipFetch: true });
+		runInBackground(refresh(ctx, { allowStaleCache: true, skipFetch: !isActiveCodex(ctx) }));
+		runInBackground(refreshStatus(ctx, { allowStaleCache: true, skipFetch: true }));
 		pi.events.emit("sub-core:ready", { state: lastState, settings });
 	});
 
@@ -701,8 +778,8 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 	pi.on("model_select" as unknown as "session_start", async (_event: unknown, ctx: ExtensionContext) => {
 		controllerState.currentProvider = undefined;
 		controllerState.cachedUsage = undefined;
-		void refresh(ctx, { force: true, allowStaleCache: true });
-		void refreshStatus(ctx, { force: true, allowStaleCache: true });
+		runInBackground(refresh(ctx, { force: true, allowStaleCache: true }));
+		runInBackground(refreshStatus(ctx, { force: true, allowStaleCache: true }));
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -712,7 +789,7 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		if (startupWatchTimer) clearTimeout(startupWatchTimer);
 		for (const unsubscribe of eventUnsubscribers) unsubscribe();
 		selectionVersion++;
-		activeCodex.clear();
+		activeCodexLoader.get()?.clear();
 		if (usageRefreshTimer) {
 			clearTimeout(usageRefreshTimer);
 			usageRefreshTimer = undefined;
