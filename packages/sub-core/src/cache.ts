@@ -297,9 +297,13 @@ export function watchCacheUpdates(options?: CacheWatchOptions): () => void {
 	const pollIntervalMs = options?.pollIntervalMs ?? 5000;
 	const lockRetryMs = options?.lockRetryMs ?? 1000;
 	let debounceTimer: NodeJS.Timeout | undefined;
+	let pollTimer: NodeJS.Timeout | undefined;
 	let lockRetryPending = false;
+	let lockDeferred = false;
 	let lastSnapshot = "";
 	let lastMtimeMs = 0;
+	let lastIno = 0;
+	let lastSize = -1;
 	let stopped = false;
 
 	const scheduleLockRetry = () => {
@@ -307,22 +311,27 @@ export function watchCacheUpdates(options?: CacheWatchOptions): () => void {
 		lockRetryPending = true;
 		void waitForLockRelease(LOCK_PATH, lockRetryMs).then((released) => {
 			lockRetryPending = false;
-			if (released) {
+			if (released && !stopped) {
 				emitFromCache();
 			}
 		});
 	};
 
 	const emitFromCache = () => {
+		if (stopped) return;
 		try {
 			if (fs.existsSync(LOCK_PATH)) {
+				lockDeferred = true;
 				scheduleLockRetry();
 				return;
 			}
+			lockDeferred = false;
 			const stat = fs.statSync(CACHE_PATH, { throwIfNoEntry: false });
 			if (!stat || !stat.mtimeMs) return;
-			if (stat.mtimeMs === lastMtimeMs) return;
+			if (stat.mtimeMs === lastMtimeMs && stat.ino === lastIno && stat.size === lastSize) return;
 			lastMtimeMs = stat.mtimeMs;
+			lastIno = stat.ino;
+			lastSize = stat.size;
 			const content = fs.readFileSync(CACHE_PATH, "utf-8");
 			if (content === lastSnapshot) return;
 			lastSnapshot = content;
@@ -340,25 +349,73 @@ export function watchCacheUpdates(options?: CacheWatchOptions): () => void {
 	const scheduleEmit = () => {
 		if (stopped) return;
 		if (debounceTimer) clearTimeout(debounceTimer);
-		debounceTimer = setTimeout(() => emitFromCache(), debounceMs);
+		debounceTimer = setTimeout(() => {
+			debounceTimer = undefined;
+			emitFromCache();
+		}, debounceMs);
+		debounceTimer.unref?.();
 	};
 
-	let watcher: fs.FSWatcher | undefined;
-	try {
-		watcher = fs.watch(CACHE_PATH, scheduleEmit);
-		watcher.unref?.();
-	} catch {
-		watcher = undefined;
-	}
+	const cacheDir = path.dirname(CACHE_PATH);
+	const cacheFileName = path.basename(CACHE_PATH);
+	const lockFileName = path.basename(LOCK_PATH);
 
-const pollTimer = setInterval(() => emitFromCache(), pollIntervalMs);
-	pollTimer.unref?.();
+	let watcher: fs.FSWatcher | undefined;
+
+	const startFallbackPoll = () => {
+		if (stopped || pollTimer) return;
+		pollTimer = setInterval(() => {
+			if (!watcher && tryAttachWatcher()) {
+				if (pollTimer) {
+					clearInterval(pollTimer);
+					pollTimer = undefined;
+				}
+			}
+			emitFromCache();
+		}, pollIntervalMs);
+		pollTimer.unref?.();
+	};
+
+	const tryAttachWatcher = (): boolean => {
+		if (stopped || watcher) return Boolean(watcher);
+		try {
+			const nextWatcher = fs.watch(cacheDir, (_eventType, filename) => {
+				if (stopped) return;
+				const changed = filename?.toString();
+				if (changed && changed !== cacheFileName) {
+					if (changed === lockFileName && lockDeferred && !fs.existsSync(LOCK_PATH)) {
+						scheduleEmit();
+					}
+					return;
+				}
+				scheduleEmit();
+			});
+			nextWatcher.unref?.();
+			nextWatcher.on?.("error", () => {
+				nextWatcher.close();
+				if (watcher === nextWatcher) {
+					watcher = undefined;
+					startFallbackPoll();
+				}
+			});
+			watcher = nextWatcher;
+			return true;
+		} catch {
+			watcher = undefined;
+			return false;
+		}
+	};
+
+	if (!tryAttachWatcher()) {
+		startFallbackPoll();
+	}
 
 	return () => {
 		stopped = true;
 		if (debounceTimer) clearTimeout(debounceTimer);
 		if (pollTimer) clearInterval(pollTimer);
 		watcher?.close();
+		watcher = undefined;
 	};
 }
 

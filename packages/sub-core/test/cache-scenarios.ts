@@ -14,6 +14,7 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -231,6 +232,112 @@ const SCENARIOS: Record<string, () => Promise<void> | void> = {
 		assert.ok(updates.includes('copilot'));
 		check('watcher ignores the temporary cache while the lock is held', true);
 		check('watcher reports the temporary cache update after lock release', true);
+	},
+
+	async 'watch-atomic-rename-no-poller'() {
+		fs.mkdirSync(path.dirname(CACHE_PATH), { recursive: true });
+		fs.writeFileSync(CACHE_PATH, '{}', 'utf-8');
+
+		const intervalDelays: number[] = [];
+		const origSetInterval = globalThis.setInterval;
+		globalThis.setInterval = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+			intervalDelays.push(Number(delay ?? 0));
+			return origSetInterval(fn, delay, ...args);
+		}) as typeof globalThis.setInterval;
+
+		const providersSeen: string[] = [];
+		const snapshotsSeen: number[] = [];
+		const offUpdate = onCacheUpdate((provider) => providersSeen.push(provider));
+		const offSnapshot = onCacheSnapshot((cache) => snapshotsSeen.push(Object.keys(cache).length));
+		const stop = watchCacheUpdates({ debounceMs: 15 });
+
+		try {
+			assert.deepEqual(
+				intervalDelays,
+				[],
+				`watchCacheUpdates must not create a setInterval poller when fs.watch succeeds, got ${JSON.stringify(intervalDelays)}`,
+			);
+
+			const writeAtomic = (payload: unknown) => {
+				const tempPath = `${CACHE_PATH}.atomic-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`;
+				fs.writeFileSync(tempPath, JSON.stringify(payload), 'utf-8');
+				fs.renameSync(tempPath, CACHE_PATH);
+			};
+
+			writeAtomic({
+				anthropic: {
+					fetchedAt: Date.now(),
+					usage: { provider: 'anthropic', displayName: 'Anthropic', windows: [{ label: '5h', usedPercent: 10 }] },
+				},
+			});
+			await wait(100);
+			assert.ok(providersSeen.includes('anthropic'), 'first atomic cache write must emit via fs.watch');
+
+			writeAtomic({
+				anthropic: {
+					fetchedAt: Date.now(),
+					usage: { provider: 'anthropic', displayName: 'Anthropic', windows: [{ label: '5h', usedPercent: 10 }] },
+				},
+				openrouter: {
+					fetchedAt: Date.now(),
+					usage: { provider: 'openrouter', displayName: 'OpenRouter', windows: [] },
+				},
+			});
+			await wait(100);
+			assert.ok(providersSeen.includes('openrouter'), 'second atomic cache write must emit after inode replacement');
+			assert.ok(snapshotsSeen.length >= 2, 'both atomic cache writes must emit snapshots');
+			check('zero setInterval pollers created when fs.watch succeeds', true);
+			check('consecutive atomic cache renames both trigger updates', true);
+		} finally {
+			stop();
+			offUpdate();
+			offSnapshot();
+			globalThis.setInterval = origSetInterval;
+		}
+	},
+
+	async 'watch-fallback-on-error'() {
+		fs.mkdirSync(path.dirname(CACHE_PATH), { recursive: true });
+		fs.writeFileSync(CACHE_PATH, '{}', 'utf-8');
+
+		const intervalDelays: number[] = [];
+		const origSetInterval = globalThis.setInterval;
+		const origWatch = fs.watch;
+		globalThis.setInterval = ((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+			intervalDelays.push(Number(delay ?? 0));
+			return origSetInterval(fn, delay, ...args);
+		}) as typeof globalThis.setInterval;
+		fs.watch = (() => {
+			throw new Error('ENOSPC: synthetic watch unavailable');
+		}) as typeof fs.watch;
+		syncBuiltinESMExports();
+
+		const providersSeen: string[] = [];
+		const offUpdate = onCacheUpdate((provider) => providersSeen.push(provider));
+		const stop = watchCacheUpdates({ debounceMs: 5, pollIntervalMs: 25 });
+
+		try {
+			assert.deepEqual(intervalDelays, [25], 'fallback poller must activate only when fs.watch throws');
+			fs.writeFileSync(
+				CACHE_PATH,
+				JSON.stringify({
+					xai: {
+						fetchedAt: Date.now(),
+						usage: { provider: 'xai', displayName: 'xAI', windows: [] },
+					},
+				}),
+				'utf-8',
+			);
+			await wait(90);
+			assert.ok(providersSeen.includes('xai'), 'fallback poller must deliver cache updates');
+			check('fallback polling activates when fs.watch throws and delivers updates', true);
+		} finally {
+			stop();
+			offUpdate();
+			fs.watch = origWatch;
+			syncBuiltinESMExports();
+			globalThis.setInterval = origSetInterval;
+		}
 	},
 
 	async 'fetch-cache-lock'() {

@@ -5,6 +5,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { Dependencies, ProviderName, SubCoreState, UsageSnapshot } from "./src/types.js";
 import { getDefaultSettings, type Settings } from "./src/settings-types.js";
 import type { ProviderUsageEntry } from "./src/usage/types.js";
@@ -46,6 +47,8 @@ const TOOL_NAMES = {
 
 type ToolName = (typeof TOOL_NAMES)[keyof typeof TOOL_NAMES][number];
 
+const SETTINGS_FALLBACK_POLL_MS = 30_000;
+
 type SubCoreGlobalState = { active: boolean };
 const subCoreGlobal = globalThis as typeof globalThis & { __piSubCore?: SubCoreGlobalState };
 
@@ -86,8 +89,9 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 	}
 	subCoreGlobal.__piSubCore = { active: true };
 
-	let usageRefreshInterval: ReturnType<typeof setInterval> | undefined;
-	let statusRefreshInterval: ReturnType<typeof setInterval> | undefined;
+	let usageRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let statusRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let refreshScheduleVersion = 0;
 	let lastContext: ExtensionContext | undefined;
 	let lastUsageRefreshAt = 0;
 	let lastStatusRefreshAt = 0;
@@ -260,48 +264,86 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		await controller.cycleProvider(ctx, settings, controllerState, emitUpdate);
 	}
 
+	function schedulePeriodicRefresh(
+		scheduleVersion: number,
+		intervalMs: number,
+		getLastAt: () => number,
+		run: (ctx: ExtensionContext) => Promise<void>,
+		setTimer: (timer: ReturnType<typeof setTimeout> | undefined) => void,
+	): void {
+		if (intervalMs <= 0 || disposed) return;
+		const isStale = () => disposed || scheduleVersion !== refreshScheduleVersion;
+		const arm = (delayMs: number): void => {
+			if (isStale()) return;
+			const timer = setTimeout(() => {
+				setTimer(undefined);
+				if (isStale()) return;
+				if (!lastContext) {
+					arm(intervalMs);
+					return;
+				}
+				const lastAt = getLastAt();
+				const elapsed = lastAt > 0 ? Date.now() - lastAt : intervalMs;
+				if (elapsed >= intervalMs) {
+					void run(lastContext).finally(() => {
+						if (!isStale()) {
+							arm(intervalMs);
+						}
+					});
+				} else {
+					arm(Math.max(1, intervalMs - elapsed));
+				}
+			}, delayMs);
+			timer.unref?.();
+			setTimer(timer);
+		};
+		const lastAt = getLastAt();
+		const initialDelay = lastAt > 0
+			? Math.max(1, intervalMs - (Date.now() - lastAt))
+			: Math.min(intervalMs, 10_000);
+		arm(initialDelay);
+	}
+
 	function setupRefreshInterval(): void {
 		if (disposed) return;
-		if (usageRefreshInterval) {
-			clearInterval(usageRefreshInterval);
-			usageRefreshInterval = undefined;
+		const scheduleVersion = ++refreshScheduleVersion;
+		if (usageRefreshTimer) {
+			clearTimeout(usageRefreshTimer);
+			usageRefreshTimer = undefined;
 		}
-		if (statusRefreshInterval) {
-			clearInterval(statusRefreshInterval);
-			statusRefreshInterval = undefined;
-		}
-
-		const usageIntervalMs = settings.behavior.refreshInterval * 1000;
-		if (usageIntervalMs > 0) {
-			const usageTickMs = Math.min(usageIntervalMs, 10000);
-			usageRefreshInterval = setInterval(() => {
-				if (!lastContext) return;
-				const elapsed = lastUsageRefreshAt ? Date.now() - lastUsageRefreshAt : usageIntervalMs + 1;
-				if (elapsed >= usageIntervalMs) {
-					void refresh(lastContext);
-				}
-			}, usageTickMs);
-			usageRefreshInterval.unref?.();
+		if (statusRefreshTimer) {
+			clearTimeout(statusRefreshTimer);
+			statusRefreshTimer = undefined;
 		}
 
-		const statusIntervalMs = settings.statusRefresh.refreshInterval * 1000;
-		if (statusIntervalMs > 0) {
-			const statusTickMs = Math.min(statusIntervalMs, 10000);
-			statusRefreshInterval = setInterval(() => {
-				if (!lastContext) return;
-				const elapsed = lastStatusRefreshAt ? Date.now() - lastStatusRefreshAt : statusIntervalMs + 1;
-				if (elapsed >= statusIntervalMs) {
-					void refreshStatus(lastContext);
-				}
-			}, statusTickMs);
-			statusRefreshInterval.unref?.();
-		}
+		schedulePeriodicRefresh(
+			scheduleVersion,
+			settings.behavior.refreshInterval * 1000,
+			() => lastUsageRefreshAt,
+			(ctx) => refresh(ctx),
+			(timer) => { usageRefreshTimer = timer; },
+		);
+		schedulePeriodicRefresh(
+			scheduleVersion,
+			settings.statusRefresh.refreshInterval * 1000,
+			() => lastStatusRefreshAt,
+			(ctx) => refreshStatus(ctx),
+			(timer) => { statusRefreshTimer = timer; },
+		);
 	}
 
 	function applySettingsPatch(patch: Partial<Settings>): void {
 		ensureSettingsLoaded();
 		settings = deepMerge(settings, patch);
-		saveSettings(settings);
+		if (saveSettings(settings)) {
+			settingsSnapshot = JSON.stringify(settings, null, 2);
+			try {
+				const stat = fs.statSync(SETTINGS_PATH, { throwIfNoEntry: false });
+				if (stat?.mtimeMs) settingsMtimeMs = stat.mtimeMs;
+			} catch {
+				// Ignore
+			}
+		}
 		setupRefreshInterval();
 		pi.events.emit("sub-core:settings:updated", { settings });
 	}
@@ -338,11 +380,12 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		applySettingsFromDisk();
 	}
 
-	function checkSettingsFile(): void {
+	function checkSettingsFile(forceRead = false): void {
+		if (disposed) return;
 		try {
 			const stat = fs.statSync(SETTINGS_PATH, { throwIfNoEntry: false });
 			if (!stat || !stat.mtimeMs) return;
-			if (stat.mtimeMs === settingsMtimeMs) return;
+			if (!forceRead && stat.mtimeMs === settingsMtimeMs) return;
 			settingsMtimeMs = stat.mtimeMs;
 			refreshSettingsSnapshot();
 		} catch {
@@ -351,8 +394,55 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 	}
 
 	function scheduleSettingsRefresh(): void {
+		if (disposed) return;
 		if (settingsDebounce) clearTimeout(settingsDebounce);
-		settingsDebounce = setTimeout(() => checkSettingsFile(), 200);
+		settingsDebounce = setTimeout(() => {
+			settingsDebounce = undefined;
+			checkSettingsFile(true);
+		}, 200);
+		settingsDebounce.unref?.();
+	}
+
+	const settingsDir = path.dirname(SETTINGS_PATH);
+	const settingsFileName = path.basename(SETTINGS_PATH);
+
+	function startSettingsFallbackPoll(): void {
+		if (disposed || settingsPoll) return;
+		settingsPoll = setInterval(() => {
+			if (!settingsWatcher && tryAttachSettingsWatcher()) {
+				if (settingsPoll) {
+					clearInterval(settingsPoll);
+					settingsPoll = undefined;
+				}
+			}
+			checkSettingsFile();
+		}, SETTINGS_FALLBACK_POLL_MS);
+		settingsPoll.unref?.();
+	}
+
+	function tryAttachSettingsWatcher(): boolean {
+		if (disposed || settingsWatcher) return Boolean(settingsWatcher);
+		try {
+			const nextWatcher = fs.watch(settingsDir, (_eventType, filename) => {
+				if (disposed) return;
+				const changed = filename?.toString();
+				if (changed && changed !== settingsFileName) return;
+				scheduleSettingsRefresh();
+			});
+			nextWatcher.unref?.();
+			nextWatcher.on?.("error", () => {
+				nextWatcher.close();
+				if (settingsWatcher === nextWatcher) {
+					settingsWatcher = undefined;
+					startSettingsFallbackPoll();
+				}
+			});
+			settingsWatcher = nextWatcher;
+			return true;
+		} catch {
+			settingsWatcher = undefined;
+			return false;
+		}
 	}
 
 	function startSettingsWatch(): void {
@@ -371,14 +461,9 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 				}
 			}
 		}
-		try {
-			settingsWatcher = fs.watch(SETTINGS_PATH, scheduleSettingsRefresh);
-			settingsWatcher.unref?.();
-		} catch {
-			settingsWatcher = undefined;
+		if (!tryAttachSettingsWatcher()) {
+			startSettingsFallbackPoll();
 		}
-		settingsPoll = setInterval(() => checkSettingsFile(), 2000);
-		settingsPoll.unref?.();
 	}
 
 	async function getEntries(force?: boolean): Promise<ProviderUsageEntry[]> {
@@ -612,13 +697,13 @@ export default function createExtension(pi: ExtensionAPI, deps: Dependencies = c
 		for (const unsubscribe of eventUnsubscribers) unsubscribe();
 		selectionVersion++;
 		activeCodex.clear();
-		if (usageRefreshInterval) {
-			clearInterval(usageRefreshInterval);
-			usageRefreshInterval = undefined;
+		if (usageRefreshTimer) {
+			clearTimeout(usageRefreshTimer);
+			usageRefreshTimer = undefined;
 		}
-		if (statusRefreshInterval) {
-			clearInterval(statusRefreshInterval);
-			statusRefreshInterval = undefined;
+		if (statusRefreshTimer) {
+			clearTimeout(statusRefreshTimer);
+			statusRefreshTimer = undefined;
 		}
 		if (settingsDebounce) {
 			clearTimeout(settingsDebounce);

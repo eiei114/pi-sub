@@ -8,7 +8,7 @@ import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendi
 import { Container, Input, SelectList, Spacer, Text, truncateToWidth, wrapTextWithAnsi, visibleWidth } from "@earendil-works/pi-tui";
 import * as fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { ProviderName, ProviderUsageEntry, SubCoreAllState, SubCoreState, UsageSnapshot } from "./src/types.js";
 import { type Settings, type BaseTextColor, type WidgetBackgroundColor } from "./src/settings-types.js";
 import { isBackgroundColor, resolveBackgroundColor, resolveBaseTextColor, resolveDividerColor } from "./src/settings-types.js";
@@ -138,9 +138,11 @@ export default function createExtension(pi: ExtensionAPI) {
 	let settingsWatcher: fs.FSWatcher | undefined;
 	let settingsPoll: NodeJS.Timeout | undefined;
 	let settingsDebounce: NodeJS.Timeout | undefined;
+	let startupWatchTimer: NodeJS.Timeout | undefined;
 	let settingsSnapshot = "";
 	let settingsMtimeMs = 0;
 	let settingsWatchStarted = false;
+	let disposed = false;
 	let subCoreBootstrapAttempted = false;
 
 	async function probeSubCore(timeoutMs = 200): Promise<boolean> {
@@ -424,11 +426,12 @@ export default function createExtension(pi: ExtensionAPI) {
 		applySettingsFromDisk();
 	}
 
-	function checkSettingsFile(): void {
+	function checkSettingsFile(forceRead = false): void {
+		if (disposed) return;
 		try {
 			const stat = fs.statSync(SETTINGS_PATH, { throwIfNoEntry: false });
 			if (!stat || !stat.mtimeMs) return;
-			if (stat.mtimeMs === settingsMtimeMs) return;
+			if (!forceRead && stat.mtimeMs === settingsMtimeMs) return;
 			settingsMtimeMs = stat.mtimeMs;
 			refreshSettingsSnapshot();
 		} catch {
@@ -437,11 +440,60 @@ export default function createExtension(pi: ExtensionAPI) {
 	}
 
 	function scheduleSettingsRefresh(): void {
+		if (disposed) return;
 		if (settingsDebounce) clearTimeout(settingsDebounce);
-		settingsDebounce = setTimeout(() => checkSettingsFile(), 200);
+		settingsDebounce = setTimeout(() => {
+			settingsDebounce = undefined;
+			checkSettingsFile(true);
+		}, 200);
+		settingsDebounce.unref?.();
+	}
+
+	const settingsDir = dirname(SETTINGS_PATH);
+	const settingsFileName = basename(SETTINGS_PATH);
+	const SETTINGS_FALLBACK_POLL_MS = 30_000;
+
+	function startSettingsFallbackPoll(): void {
+		if (disposed || settingsPoll) return;
+		settingsPoll = setInterval(() => {
+			if (!settingsWatcher && tryAttachSettingsWatcher()) {
+				if (settingsPoll) {
+					clearInterval(settingsPoll);
+					settingsPoll = undefined;
+				}
+			}
+			checkSettingsFile();
+		}, SETTINGS_FALLBACK_POLL_MS);
+		settingsPoll.unref?.();
+	}
+
+	function tryAttachSettingsWatcher(): boolean {
+		if (disposed || settingsWatcher) return Boolean(settingsWatcher);
+		try {
+			const nextWatcher = fs.watch(settingsDir, (_eventType, filename) => {
+				if (disposed) return;
+				const changed = filename?.toString();
+				if (changed && changed !== settingsFileName) return;
+				scheduleSettingsRefresh();
+			});
+			nextWatcher.unref?.();
+			nextWatcher.on?.("error", () => {
+				nextWatcher.close();
+				if (settingsWatcher === nextWatcher) {
+					settingsWatcher = undefined;
+					startSettingsFallbackPoll();
+				}
+			});
+			settingsWatcher = nextWatcher;
+			return true;
+		} catch {
+			settingsWatcher = undefined;
+			return false;
+		}
 	}
 
 	function startSettingsWatch(): void {
+		if (disposed) return;
 		if (settingsWatchStarted) return;
 		settingsWatchStarted = true;
 		if (!settingsSnapshot) {
@@ -456,14 +508,9 @@ export default function createExtension(pi: ExtensionAPI) {
 				}
 			}
 		}
-		try {
-			settingsWatcher = fs.watch(SETTINGS_PATH, scheduleSettingsRefresh);
-			settingsWatcher.unref?.();
-		} catch {
-			settingsWatcher = undefined;
+		if (!tryAttachSettingsWatcher()) {
+			startSettingsFallbackPoll();
 		}
-		settingsPoll = setInterval(() => checkSettingsFile(), 2000);
-		settingsPoll.unref?.();
 	}
 
 	function formatUsageContent(
@@ -1074,8 +1121,14 @@ export default function createExtension(pi: ExtensionAPI) {
 			}
 		}
 
-		const watchTimer = setTimeout(() => startSettingsWatch(), 0);
-		watchTimer.unref?.();
+		if (startupWatchTimer) {
+			clearTimeout(startupWatchTimer);
+		}
+		startupWatchTimer = setTimeout(() => {
+			startupWatchTimer = undefined;
+			startSettingsWatch();
+		}, 0);
+		startupWatchTimer.unref?.();
 
 		const sessionContext = ctx;
 		void (async () => {
@@ -1112,7 +1165,23 @@ export default function createExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		disposed = true;
 		lastContext = undefined;
+		if (startupWatchTimer) {
+			clearTimeout(startupWatchTimer);
+			startupWatchTimer = undefined;
+		}
+		if (settingsDebounce) {
+			clearTimeout(settingsDebounce);
+			settingsDebounce = undefined;
+		}
+		if (settingsPoll) {
+			clearInterval(settingsPoll);
+			settingsPoll = undefined;
+		}
+		settingsWatcher?.close();
+		settingsWatcher = undefined;
+		settingsWatchStarted = false;
 		if (fetchFailureTimer) {
 			clearInterval(fetchFailureTimer);
 			fetchFailureTimer = undefined;

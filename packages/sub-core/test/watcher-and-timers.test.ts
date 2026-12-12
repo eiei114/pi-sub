@@ -1,0 +1,400 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const indexUrl = pathToFileURL(path.join(packageRoot, "index.ts")).href;
+const settingsUrl = pathToFileURL(path.join(packageRoot, "src/settings.ts")).href;
+const settingsTypesUrl = pathToFileURL(path.join(packageRoot, "src/settings-types.ts")).href;
+
+function runSubCoreProbe(t: test.TestContext, script: string): Record<string, unknown> {
+	const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sub-core-watch-"));
+	t.after(() => fs.rmSync(fixtureDir, { recursive: true, force: true }));
+	const agentDir = path.join(fixtureDir, "agent");
+	const homeDir = path.join(fixtureDir, "home");
+	fs.mkdirSync(path.join(agentDir, "cache", "sub-core"), { recursive: true });
+	fs.mkdirSync(homeDir, { recursive: true });
+
+	const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+		cwd: packageRoot,
+		env: {
+			...process.env,
+			NODE_OPTIONS: "",
+			PI_CODING_AGENT_DIR: agentDir,
+			HOME: homeDir,
+			USERPROFILE: homeDir,
+			XDG_CONFIG_HOME: path.join(homeDir, ".config"),
+			XDG_CACHE_HOME: path.join(homeDir, ".cache"),
+		},
+		encoding: "utf8",
+		timeout: 15_000,
+	});
+
+	assert.equal(result.status, 0, `probe failed (status=${result.status}):\n${result.stderr}\n${result.stdout}`);
+	return JSON.parse(result.stdout.trim()) as Record<string, unknown>;
+}
+
+test("Given active fs.watch, When sub-core starts and settings file is atomically replaced, Then zero idle setInterval pollers run and settings reload", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+
+const intervalDelays = [];
+const origSetInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, delay, ...args) => {
+	intervalDelays.push(Number(delay ?? 0));
+	return origSetInterval(fn, delay, ...args);
+};
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+initial.behavior.refreshInterval = 0;
+initial.statusRefresh.refreshInterval = 0;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+
+const bus = new EventEmitter();
+const lifecycle = new Map();
+const pi = {
+	events: {
+		on: (event, fn) => { bus.on(event, fn); return () => bus.off(event, fn); },
+		emit: (event, payload) => bus.emit(event, payload),
+	},
+	on: (event, fn) => {
+		const list = lifecycle.get(event) ?? [];
+		list.push(fn);
+		lifecycle.set(event, list);
+	},
+	registerCommand: () => {},
+	registerTool: () => {},
+};
+const deps = {
+	fetch: async () => Response.json({}),
+	readFile: () => undefined,
+	fileExists: () => false,
+	execFileSync: () => "",
+	execFileSyncWithStderr: () => ({ stdout: "", stderr: "" }),
+	homedir: () => process.env.HOME,
+	env: {},
+};
+
+createExtension(pi, deps);
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, { model: undefined, hasUI: false });
+}
+await new Promise((r) => setTimeout(r, 30));
+
+const updates = [];
+bus.on("sub-core:settings:updated", ({ settings }) => updates.push(settings));
+
+const next = {
+	...initial,
+	providers: {
+		...initial.providers,
+		xai: { ...initial.providers.xai, enabled: "off" },
+	},
+};
+const tmpPath = SETTINGS_PATH + ".atomic.tmp";
+fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), "utf8");
+fs.renameSync(tmpPath, SETTINGS_PATH);
+const deadline = Date.now() + 2000;
+while (updates.length === 0 && Date.now() < deadline) {
+	await new Promise((r) => setTimeout(r, 25));
+}
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({
+	intervalDelays,
+	updateCount: updates.length,
+	xaiEnabled: updates.at(-1)?.providers?.xai?.enabled ?? null,
+}));
+`,
+	);
+
+	assert.deepEqual(report.intervalDelays, [], `expected zero setInterval pollers, got ${JSON.stringify(report.intervalDelays)}`);
+	assert.ok(Number(report.updateCount) >= 1, "settings update must fire after atomic rename replacement");
+	assert.equal(report.xaiEnabled, "off");
+});
+
+test("Given non-zero refresh intervals, When sub-core starts, Then no 2s/5s/10s idle setInterval pollers are scheduled", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+
+const intervalDelays = [];
+const origSetInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, delay, ...args) => {
+	intervalDelays.push(Number(delay ?? 0));
+	return origSetInterval(fn, delay, ...args);
+};
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+initial.behavior.refreshInterval = 60;
+initial.statusRefresh.refreshInterval = 60;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+
+const bus = new EventEmitter();
+const lifecycle = new Map();
+const pi = {
+	events: {
+		on: (event, fn) => { bus.on(event, fn); return () => bus.off(event, fn); },
+		emit: (event, payload) => bus.emit(event, payload),
+	},
+	on: (event, fn) => {
+		const list = lifecycle.get(event) ?? [];
+		list.push(fn);
+		lifecycle.set(event, list);
+	},
+	registerCommand: () => {},
+	registerTool: () => {},
+};
+const deps = {
+	fetch: async () => Response.json({}),
+	readFile: () => undefined,
+	fileExists: () => false,
+	execFileSync: () => "",
+	execFileSyncWithStderr: () => ({ stdout: "", stderr: "" }),
+	homedir: () => process.env.HOME,
+	env: {},
+};
+
+createExtension(pi, deps);
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, { model: undefined, hasUI: false });
+}
+await new Promise((r) => setTimeout(r, 30));
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({ intervalDelays }));
+`,
+	);
+
+	assert.deepEqual(
+		report.intervalDelays,
+		[],
+		`expected zero setInterval pollers with 60s refresh intervals, got ${JSON.stringify(report.intervalDelays)}`,
+	);
+});
+
+test("Given fs.watch fails for settings, When sub-core starts and shuts down, Then fallback polling activates and cleans up on shutdown", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+
+const intervalDelays = [];
+let cleared = 0;
+const origSetInterval = globalThis.setInterval;
+const origClearInterval = globalThis.clearInterval;
+globalThis.setInterval = (fn, delay, ...args) => {
+	intervalDelays.push(Number(delay ?? 0));
+	return origSetInterval(fn, delay, ...args);
+};
+globalThis.clearInterval = (id) => {
+	if (id !== undefined) cleared += 1;
+	return origClearInterval(id);
+};
+fs.watch = () => {
+	throw new Error("ENOSPC: synthetic settings watch failure");
+};
+syncBuiltinESMExports();
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+initial.behavior.refreshInterval = 0;
+initial.statusRefresh.refreshInterval = 0;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+
+const bus = new EventEmitter();
+const lifecycle = new Map();
+const pi = {
+	events: {
+		on: (event, fn) => { bus.on(event, fn); return () => bus.off(event, fn); },
+		emit: (event, payload) => bus.emit(event, payload),
+	},
+	on: (event, fn) => {
+		const list = lifecycle.get(event) ?? [];
+		list.push(fn);
+		lifecycle.set(event, list);
+	},
+	registerCommand: () => {},
+	registerTool: () => {},
+};
+const deps = {
+	fetch: async () => Response.json({}),
+	readFile: () => undefined,
+	fileExists: () => false,
+	execFileSync: () => "",
+	execFileSyncWithStderr: () => ({ stdout: "", stderr: "" }),
+	homedir: () => process.env.HOME,
+	env: {},
+};
+
+createExtension(pi, deps);
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, { model: undefined, hasUI: false });
+}
+await new Promise((r) => setTimeout(r, 30));
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({ intervalDelays, cleared }));
+`,
+	);
+
+	const delays = report.intervalDelays as number[];
+	assert.ok(delays.length >= 1, "fallback poller must activate when fs.watch throws");
+	assert.ok(Number(report.cleared) >= delays.length, "session_shutdown must clear all fallback pollers");
+});
+
+test("Given periodic refresh timers, When starting cold, re-arming mid-session, and firing, Then cold delay stays <=10s, elapsed time is preserved, and timers self-reschedule", (t) => {
+	const report = runSubCoreProbe(
+		t,
+		`
+import fs from "node:fs";
+import { EventEmitter } from "node:events";
+
+const timeoutDelays = [];
+const intervalDelays = [];
+const origSetTimeout = globalThis.setTimeout;
+const origSetInterval = globalThis.setInterval;
+globalThis.setTimeout = (fn, delay, ...args) => {
+	timeoutDelays.push(Number(delay ?? 0));
+	return origSetTimeout(fn, delay, ...args);
+};
+globalThis.setInterval = (fn, delay, ...args) => {
+	intervalDelays.push(Number(delay ?? 0));
+	return origSetInterval(fn, delay, ...args);
+};
+
+const { default: createExtension } = await import(${JSON.stringify(indexUrl)});
+const { SETTINGS_PATH } = await import(${JSON.stringify(settingsUrl)});
+const { getDefaultSettings } = await import(${JSON.stringify(settingsTypesUrl)});
+
+const initial = getDefaultSettings();
+initial.behavior.refreshInterval = 60;
+initial.behavior.minRefreshInterval = 0;
+initial.statusRefresh.refreshInterval = 0;
+fs.writeFileSync(SETTINGS_PATH, JSON.stringify(initial, null, 2), "utf8");
+
+let keyFetches = 0;
+const bus = new EventEmitter();
+const lifecycle = new Map();
+const pi = {
+	events: {
+		on: (event, fn) => { bus.on(event, fn); return () => bus.off(event, fn); },
+		emit: (event, payload) => bus.emit(event, payload),
+	},
+	on: (event, fn) => {
+		const list = lifecycle.get(event) ?? [];
+		list.push(fn);
+		lifecycle.set(event, list);
+	},
+	registerCommand: () => {},
+	registerTool: () => {},
+};
+const deps = {
+	fetch: async (url) => {
+		const target = String(url);
+		if (target === "https://openrouter.ai/api/v1/key") {
+			keyFetches += 1;
+			return Response.json({ data: { limit: 10, limit_remaining: 7, usage: 3 } });
+		}
+		if (target === "https://openrouter.ai/api/v1/credits") {
+			return Response.json({ data: { total_credits: 20, total_usage: 5 } });
+		}
+		return Response.json({});
+	},
+	readFile: () => undefined,
+	fileExists: () => false,
+	execFileSync: () => "",
+	execFileSyncWithStderr: () => ({ stdout: "", stderr: "" }),
+	homedir: () => process.env.HOME,
+	env: { OPENROUTER_API_KEY: "test-openrouter-key" },
+};
+
+createExtension(pi, deps);
+const ctx = { model: { provider: "openrouter", id: "openai/gpt-4o" }, hasUI: false };
+for (const fn of lifecycle.get("session_start") ?? []) {
+	await fn({}, ctx);
+}
+const coldRefreshDelays = timeoutDelays.filter((d) => d >= 1000);
+
+// Complete one real refresh so lastUsageRefreshAt > 0.
+for (const fn of lifecycle.get("turn_end") ?? []) {
+	await fn({}, ctx);
+}
+await new Promise((r) => origSetTimeout(r, 80));
+
+// Re-arm via settings patch; initial delay must subtract elapsed time instead of resetting to 60_000.
+const beforeRearmIndex = timeoutDelays.length;
+bus.emit("sub-core:settings:patch", { patch: { behavior: { refreshInterval: 60 } } });
+const rearmDelays = timeoutDelays.slice(beforeRearmIndex).filter((d) => d >= 1000);
+
+// Lower refresh interval to 60ms so the periodic setTimeout fires and self-reschedules multiple times.
+const beforeShortIndex = timeoutDelays.length;
+bus.emit("sub-core:settings:patch", { patch: { behavior: { refreshInterval: 0.06, minRefreshInterval: 0 } } });
+await new Promise((r) => origSetTimeout(r, 15));
+const fetchesAfterShortPatch = keyFetches;
+
+const deadline = Date.now() + 2000;
+while (keyFetches < fetchesAfterShortPatch + 2 && Date.now() < deadline) {
+	await new Promise((r) => origSetTimeout(r, 20));
+}
+const shortDelays = timeoutDelays.slice(beforeShortIndex);
+
+for (const fn of lifecycle.get("session_shutdown") ?? []) {
+	await fn({}, {});
+}
+console.log(JSON.stringify({
+	intervalDelays,
+	coldRefreshDelays,
+	rearmDelays,
+	fetchesAfterShortPatch,
+	finalKeyFetches: keyFetches,
+	hasExactShortReschedule: shortDelays.includes(60),
+}));
+`,
+	);
+
+	assert.deepEqual(report.intervalDelays, [], `expected zero setInterval pollers, got ${JSON.stringify(report.intervalDelays)}`);
+	assert.deepEqual(report.coldRefreshDelays, [10_000], "cold-start refresh timer must preserve <=10s initial fetch latency");
+	const rearmDelays = report.rearmDelays as number[];
+	assert.equal(rearmDelays.length, 1, `expected one re-armed usage timer, got ${JSON.stringify(rearmDelays)}`);
+	assert.ok(
+		rearmDelays[0] > 50_000 && rearmDelays[0] <= 59_960,
+		`re-armed delay must preserve elapsed time (<60000ms), got ${rearmDelays[0]}`,
+	);
+	assert.ok(
+		Number(report.finalKeyFetches) >= Number(report.fetchesAfterShortPatch) + 2,
+		`periodic setTimeout must fire and self-reschedule (afterPatch=${report.fetchesAfterShortPatch}, final=${report.finalKeyFetches})`,
+	);
+	assert.equal(report.hasExactShortReschedule, true, "post-refresh timer must reschedule at exact intervalMs (60ms)");
+});
