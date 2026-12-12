@@ -6,7 +6,28 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const sourcePackageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const repoRoot = path.resolve(sourcePackageRoot, "..", "..");
+
+// Probes start sub-core, whose cache watcher migrates legacy cache files that live next to the
+// package (`src/paths.ts`). Run them from a disposable package copy so they never touch the checkout.
+const packageCopyRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sub-core-watch-pkg-"));
+const packageRoot = path.join(packageCopyRoot, "package");
+fs.mkdirSync(packageRoot, { recursive: true });
+fs.copyFileSync(path.join(sourcePackageRoot, "index.ts"), path.join(packageRoot, "index.ts"));
+fs.copyFileSync(path.join(sourcePackageRoot, "package.json"), path.join(packageRoot, "package.json"));
+fs.cpSync(path.join(sourcePackageRoot, "src"), path.join(packageRoot, "src"), { recursive: true });
+fs.symlinkSync(
+	path.join(repoRoot, "node_modules"),
+	path.join(packageRoot, "node_modules"),
+	process.platform === "win32" ? "junction" : "dir",
+);
+test.after(() => {
+	// Remove the node_modules link first so cleanup can never recurse into the real dependencies.
+	fs.rmSync(path.join(packageRoot, "node_modules"), { force: true });
+	fs.rmSync(packageCopyRoot, { recursive: true, force: true });
+});
+
 const indexUrl = pathToFileURL(path.join(packageRoot, "index.ts")).href;
 const settingsUrl = pathToFileURL(path.join(packageRoot, "src/settings.ts")).href;
 const settingsTypesUrl = pathToFileURL(path.join(packageRoot, "src/settings-types.ts")).href;
