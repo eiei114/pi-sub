@@ -35,6 +35,10 @@ export type CacheScenario =
 	| 'package-legacy-migration'
 	| 'truncated-json'
 	| 'watch-lock-release'
+	| 'watch-atomic-rename-no-poller'
+	| 'watch-fallback-on-error'
+	| 'watch-initial-reconcile'
+	| 'watch-dir-replaced'
 	| 'fetch-cache-lock'
 	| 'status-lock';
 
