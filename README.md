@@ -219,7 +219,8 @@ Common commands:
 - `npm run test` — run workspace tests (sub-bar + sub-core + sub-shared + sub-status)
 - `npm run lint` / `npm run lint:fix` — lint TypeScript
 - `npm run format` — format with Prettier
-- `npm run verify` — run check + test + lint
+- `npm run verify` — run check + test + lint + `smoke:pi`
+- `npm run smoke:pi` — smoke-test the packaged Pi SDK and TUI entry points
 
 Watch mode:
 
