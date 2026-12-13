@@ -1,5 +1,9 @@
 # sub-status
 
+[![npm version](https://img.shields.io/npm/v/%40eiei114%2Fpi-sub-status.svg)](https://www.npmjs.com/package/@eiei114/pi-sub-status)
+[![npm downloads](https://img.shields.io/npm/dm/%40eiei114%2Fpi-sub-status.svg)](https://www.npmjs.com/package/@eiei114/pi-sub-status)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/eiei114/pi-sub/blob/main/LICENSE)
+
 Compact status-line client for [pi-coding-agent](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent).
 
 `sub-status` is a small passive companion to `sub-core`: it renders current quota usage via `ctx.ui.setStatus(...)`, without widget UI, commands, or settings UI in v1.

@@ -1,5 +1,9 @@
 # sub-bar
 
+[![npm version](https://img.shields.io/npm/v/%40eiei114%2Fpi-sub-bar.svg)](https://www.npmjs.com/package/@eiei114/pi-sub-bar)
+[![npm downloads](https://img.shields.io/npm/dm/%40eiei114%2Fpi-sub-bar.svg)](https://www.npmjs.com/package/@eiei114/pi-sub-bar)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/eiei114/pi-sub/blob/main/LICENSE)
+
 Usage widget extension for [pi-coding-agent](https://github.com/earendil-works/pi).
 
 Displays current provider usage in a widget below the editor. Fetching and caching are handled by `sub-core`.

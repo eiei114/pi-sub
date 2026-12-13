@@ -2,8 +2,10 @@
 
 [![Join dotfield.xyz on Discord](https://img.shields.io/badge/Join%20dotfield.xyz%20on%20Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/4945dXZVW5)
 
-[![Release](https://github.com/eiei114/pi-sub/actions/workflows/release.yml/badge.svg?branch=main&event=workflow_dispatch)](https://github.com/eiei114/pi-sub/actions/workflows/release.yml)
+[![CI](https://github.com/eiei114/pi-sub/actions/workflows/ci.yml/badge.svg)](https://github.com/eiei114/pi-sub/actions/workflows/ci.yml)
+[![Publish](https://github.com/eiei114/pi-sub/actions/workflows/release.yml/badge.svg?branch=main&event=workflow_dispatch)](https://github.com/eiei114/pi-sub/actions/workflows/release.yml)
 [![npm version](https://img.shields.io/npm/v/%40eiei114%2Fpi-sub-core.svg)](https://www.npmjs.com/package/@eiei114/pi-sub-core)
+[![npm downloads](https://img.shields.io/npm/dm/%40eiei114%2Fpi-sub-core.svg)](https://www.npmjs.com/package/@eiei114/pi-sub-core)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Pi package](https://img.shields.io/badge/pi-package-purple.svg)](https://pi.dev/packages)
 [![Trusted Publishing](https://img.shields.io/badge/npm-Trusted%20Publishing-blue.svg)](RELEASE_PROCESS.md)
@@ -60,9 +62,9 @@ If you’d like to work on these, PRs or standalone packages are welcome.
 - Node.js >= 24 (see `.nvmrc`)
 - npm (bundled with Node)
 
-## Pi package manager
+## Install
 
-Install the rich widget via the pi package manager (it bundles `sub-core`):
+Install the rich widget via the pi package manager (recommended; it bundles `sub-core`):
 
 ```bash
 pi install npm:@eiei114/pi-sub-bar
@@ -76,9 +78,9 @@ pi install npm:@eiei114/pi-sub-status
 
 Install `@eiei114/pi-sub-core` separately only when you want the headless core without a display client. Installing `sub-core` separately alongside `sub-bar` or `sub-status` can load duplicate core instances.
 
-## Quick Start (manual install)
+## Quick Start (manual install fallback)
 
-For local development, link the display client(s) you want; their package metadata loads `sub-core` automatically:
+If you cannot use `pi install`, or for local development, link the display client(s) you want; their package metadata loads `sub-core` automatically:
 
 ```bash
 git clone https://github.com/eiei114/pi-sub.git
