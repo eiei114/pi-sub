@@ -1,5 +1,9 @@
 # @eiei114/pi-sub-shared
 
+[![npm version](https://img.shields.io/npm/v/%40eiei114%2Fpi-sub-shared.svg)](https://www.npmjs.com/package/@eiei114/pi-sub-shared)
+[![npm downloads](https://img.shields.io/npm/dm/%40eiei114%2Fpi-sub-shared.svg)](https://www.npmjs.com/package/@eiei114/pi-sub-shared)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/eiei114/pi-sub/blob/main/LICENSE)
+
 Shared types, metadata, and event contracts for the `sub-*` ecosystem.
 
 This package is consumed by `sub-core` and `sub-bar` to keep provider metadata, usage types, and model multipliers consistent. For repo setup and extension installation, see the root [pi-sub README](../../README.md).
