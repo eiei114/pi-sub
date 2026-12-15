@@ -2,10 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import createExtension from '../index.js';
-import { CACHE_PATH, clearCache } from '../src/cache.js';
-import { SETTINGS_PATH } from '../src/settings.js';
+import { CACHE_PATH, clearCache, readCache } from '../src/cache.js';
+import { clearSettingsCache, SETTINGS_PATH } from '../src/settings.js';
 import { getStorage, setStorage, type StorageAdapter } from '../src/storage.js';
-import { createDeps, getAuthPath } from './helpers.js';
+import { createDeps, createJsonResponse, getAuthPath } from './helpers.js';
 
 interface PiHarness {
 	pi: ExtensionAPI;
@@ -233,5 +233,109 @@ test('turn_end and tool_result do not bypass the cache TTL when the entry is fre
 		resetGlobal();
 		setStorage(originalStorage);
 		clearCache();
+	}
+});
+
+/**
+ * Companion to the fresh-cache regression above: an expired entry must trigger
+ * exactly one network fetch on `turn_end`, write the result back to the cache,
+ * and then suppress further fetches while the refreshed entry is within TTL.
+ */
+test('turn_end fetches once when the cache entry is past the TTL, then respects the refreshed TTL', async () => {
+	const originalStorage = getStorage();
+	const { storage, files } = createMemoryStorage();
+	setStorage(storage);
+	clearCache();
+	clearSettingsCache();
+	resetGlobal();
+
+	try {
+		const home = '/home/test';
+		const fetchedUrls: string[] = [];
+		const { deps, files: depFiles } = createDeps({
+			fetch: async (url) => {
+				fetchedUrls.push(String(url));
+				return createJsonResponse({
+					five_hour: { utilization: 42 },
+					seven_day: { utilization: 55 },
+				}) as unknown as Response;
+			},
+			homedir: home,
+		});
+		depFiles.set(getAuthPath(home), JSON.stringify({ anthropic: { access: 'token' } }));
+
+		// Seed an expired entry: 61s old, past the 60s refreshInterval TTL,
+		// so turn_end must refetch. minRefreshInterval is disabled so the TTL
+		// alone gates refetching: a forced refresh would fetch on every turn.
+		const fetchedAt = Date.now() - 61_000;
+		files.set(
+			CACHE_PATH,
+			JSON.stringify({
+				anthropic: {
+					fetchedAt,
+					statusFetchedAt: fetchedAt,
+					usage: {
+						provider: 'anthropic',
+						displayName: 'Anthropic (Claude)',
+						windows: [{ label: '5h', usedPercent: 12, resetDescription: '4h' }],
+					},
+					status: { indicator: 'none' },
+				},
+			}),
+		);
+
+		files.set(
+			SETTINGS_PATH,
+			JSON.stringify({
+				version: 3,
+				behavior: { refreshInterval: 60, minRefreshInterval: 0 },
+				statusRefresh: { refreshInterval: 60, minRefreshInterval: 10 },
+				providers: { anthropic: { enabled: 'on', fetchStatus: false } },
+			}),
+		);
+
+		const harness = createPiHarness();
+		createExtension(harness.pi, deps);
+
+		const ctx = createCtx();
+		await harness.emitLifecycle('session_start', ctx);
+		// session_start refreshes with skipFetch:true, so it must not hit the network.
+		assert.equal(fetchedUrls.length, 0, 'session_start should never fetch');
+
+		await harness.emitLifecycle('turn_end', ctx);
+		assert.equal(
+			fetchedUrls.length,
+			1,
+			'turn_end must fetch exactly once when the cache entry is past the TTL',
+		);
+		assert.equal(fetchedUrls[0], 'https://api.anthropic.com/api/oauth/usage');
+
+		// The fetch result must be written back so later turns see a fresh entry.
+		const entry = readCache().anthropic;
+		assert.ok(entry, 'turn_end fetch result must be written to the cache');
+		assert.ok(entry.fetchedAt > fetchedAt, 'cache entry must carry a new fetchedAt');
+		assert.deepEqual(
+			entry.usage?.windows.map((window) => ({ label: window.label, usedPercent: window.usedPercent })),
+			[
+				{ label: '5h', usedPercent: 42 },
+				{ label: 'Week', usedPercent: 55 },
+			],
+			'cache must hold the freshly fetched usage, not the expired snapshot',
+		);
+
+		await harness.emitLifecycle('turn_end', ctx);
+		assert.equal(
+			fetchedUrls.length,
+			1,
+			'turn_end must not fetch again while the refreshed entry is within TTL',
+		);
+
+		// Cleanup so the global guard, intervals and watchers do not leak across tests.
+		await harness.emitLifecycle('session_shutdown', ctx);
+	} finally {
+		resetGlobal();
+		setStorage(originalStorage);
+		clearCache();
+		clearSettingsCache();
 	}
 });
